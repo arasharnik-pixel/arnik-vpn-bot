@@ -1,235 +1,1380 @@
 import asyncio
 import os
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timezone
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+    BufferedInputFile,
+)
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.context import FSMContext
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
-ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
+ENV_ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
 
-PACKAGES = [
-    (1, 3000), (10, 30000), (20, 60000), (30, 90000),
-    (50, 150000), (75, 225000), (100, 300000)
+DEFAULT_PACKAGES = [
+    (1, 3000),
+    (10, 30000),
+    (20, 60000),
+    (30, 90000),
+    (50, 150000),
+    (75, 225000),
+    (100, 300000),
 ]
+
+DEFAULT_FEATURES = {
+    "feat_buy": "1",
+    "feat_wallet": "1",
+    "feat_discount": "1",
+    "feat_referral": "1",
+    "feat_card_pay": "1",
+}
+
+FEATURE_LABELS = {
+    "feat_buy": "خرید سرویس",
+    "feat_wallet": "کیف پول",
+    "feat_discount": "کد تخفیف",
+    "feat_referral": "زیرمجموعه‌گیری",
+    "feat_card_pay": "پرداخت کارت‌به‌کارت",
+}
+
+STATUS_LABELS = {
+    "pending": "⏳ در انتظار بررسی",
+    "delivered": "✅ تحویل‌شده",
+    "rejected": "❌ ردشده",
+}
+
 
 def db():
     conn = sqlite3.connect(DB_PATH)
-    conn.execute("""CREATE TABLE IF NOT EXISTS settings
-                    (key TEXT PRIMARY KEY, value TEXT NOT NULL)""")
-    conn.execute("""CREATE TABLE IF NOT EXISTS orders
-                    (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
-                     username TEXT, first_name TEXT, volume INTEGER NOT NULL,
-                     amount INTEGER NOT NULL, receipt_file_id TEXT,
-                     status TEXT NOT NULL DEFAULT 'pending',
-                     connection_link TEXT, created_at TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS settings (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS packages (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        volume INTEGER NOT NULL,
+                        price INTEGER NOT NULL,
+                        is_active INTEGER NOT NULL DEFAULT 1
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS users (
+                        user_id INTEGER PRIMARY KEY,
+                        username TEXT,
+                        first_name TEXT,
+                        balance INTEGER NOT NULL DEFAULT 0,
+                        referrer_id INTEGER,
+                        is_blocked INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS orders (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        username TEXT,
+                        first_name TEXT,
+                        package_id INTEGER,
+                        volume INTEGER NOT NULL,
+                        amount INTEGER NOT NULL,
+                        discount_code TEXT,
+                        discount_amount INTEGER NOT NULL DEFAULT 0,
+                        pay_method TEXT NOT NULL DEFAULT 'card',
+                        receipt_file_id TEXT,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        connection_link TEXT,
+                        reject_reason TEXT,
+                        created_at TEXT NOT NULL
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS transactions (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        amount INTEGER NOT NULL,
+                        tx_type TEXT NOT NULL,
+                        description TEXT,
+                        created_at TEXT NOT NULL
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS discounts (
+                        code TEXT PRIMARY KEY,
+                        discount_type TEXT NOT NULL,
+                        value INTEGER NOT NULL,
+                        is_active INTEGER NOT NULL DEFAULT 1
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS admins (
+                        user_id INTEGER PRIMARY KEY,
+                        added_at TEXT NOT NULL
+                    )""")
+
+    order_cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
+    for col, ddl in [
+        ("package_id", "INTEGER"),
+        ("discount_code", "TEXT"),
+        ("discount_amount", "INTEGER NOT NULL DEFAULT 0"),
+        ("pay_method", "TEXT NOT NULL DEFAULT 'card'"),
+        ("reject_reason", "TEXT"),
+    ]:
+        if col not in order_cols:
+            conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
+
+    user_cols = {r[1] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    for col, ddl in [
+        ("balance", "INTEGER NOT NULL DEFAULT 0"),
+        ("referrer_id", "INTEGER"),
+        ("is_blocked", "INTEGER NOT NULL DEFAULT 0"),
+    ]:
+        if col not in user_cols:
+            conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+
+    pkg_count = conn.execute("SELECT COUNT(*) FROM packages").fetchone()[0]
+    if pkg_count == 0:
+        conn.executemany(
+            "INSERT INTO packages(volume, price, is_active) VALUES(?, ?, 1)",
+            DEFAULT_PACKAGES,
+        )
+
+    for k, v in DEFAULT_FEATURES.items():
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)",
+            (k, v),
+        )
+    conn.execute(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES('referral_percent', '10')"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES('support_text', 'برای پشتیبانی با مدیر ربات در ارتباط باشید.')"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO settings(key, value) VALUES('guide_text', 'آموزش اتصال به‌زودی در این بخش قرار می‌گیرد.')"
+    )
     conn.commit()
     return conn
+
 
 def get_setting(key, default=""):
     with db() as c:
         row = c.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
         return row[0] if row else default
 
+
 def set_setting(key, value):
     with db() as c:
-        c.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                  (key, value))
+        c.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, str(value)),
+        )
         c.commit()
 
+
+def feature_enabled(key):
+    return get_setting(key, "1") == "1"
+
+
+def get_all_admin_ids():
+    with db() as c:
+        rows = c.execute("SELECT user_id FROM admins").fetchall()
+    return set(ENV_ADMIN_IDS) | {r[0] for r in rows}
+
+
 def is_admin(user_id):
-    return user_id in ADMIN_IDS
+    return user_id in get_all_admin_ids()
+
+
+def ensure_user(user, referrer_id=None):
+    with db() as c:
+        existing = c.execute(
+            "SELECT user_id, referrer_id FROM users WHERE user_id=?",
+            (user.id,),
+        ).fetchone()
+        if not existing:
+            valid_ref = referrer_id if (referrer_id and referrer_id != user.id) else None
+            c.execute(
+                "INSERT INTO users(user_id, username, first_name, balance, referrer_id, is_blocked, created_at) VALUES(?,?,?,0,?,0,?)",
+                (
+                    user.id,
+                    user.username or "",
+                    user.first_name or "",
+                    valid_ref,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            c.commit()
+        else:
+            c.execute(
+                "UPDATE users SET username=?, first_name=? WHERE user_id=?",
+                (user.username or "", user.first_name or "", user.id),
+            )
+            c.commit()
+
+
+def is_blocked(user_id):
+    if is_admin(user_id):
+        return False
+    with db() as c:
+        row = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return bool(row and row[0] == 1)
+
+
+def get_balance(user_id):
+    with db() as c:
+        row = c.execute("SELECT balance FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return int(row[0]) if row else 0
+
+
+def add_balance(user_id, delta, tx_type, description):
+    with db() as c:
+        c.execute(
+            "UPDATE users SET balance = balance + ? WHERE user_id=?",
+            (delta, user_id),
+        )
+        c.execute(
+            "INSERT INTO transactions(user_id, amount, tx_type, description, created_at) VALUES(?,?,?,?,?)",
+            (user_id, delta, tx_type, description, datetime.now(timezone.utc).isoformat()),
+        )
+        c.commit()
+
 
 class UserFlow(StatesGroup):
+    waiting_discount = State()
     waiting_receipt = State()
+    waiting_topup_amount = State()
+    waiting_topup_receipt = State()
+
 
 class AdminFlow(StatesGroup):
     waiting_card = State()
     waiting_link = State()
+    waiting_reject_reason = State()
+    waiting_add_pkg = State()
+    waiting_edit_pkg = State()
+    waiting_discount_create = State()
+    waiting_ref_percent = State()
+    waiting_user_lookup = State()
+    waiting_user_bal_delta = State()
+    waiting_broadcast = State()
+    waiting_support_text = State()
+    waiting_guide_text = State()
+    waiting_add_admin = State()
 
-main_kb = ReplyKeyboardMarkup(keyboard=[
-    [KeyboardButton(text="🛒 خرید سرویس حجمی"), KeyboardButton(text="💰 کیف پول")],
-    [KeyboardButton(text="👤 حساب کاربری"), KeyboardButton(text="📋 مدیریت اشتراک‌ها")],
-    [KeyboardButton(text="💡 آموزش‌ها"), KeyboardButton(text="👨‍💻 پشتیبانی")]
-], resize_keyboard=True)
 
-def packages_kb():
+main_kb = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text="🛒 خرید سرویس حجمی"), KeyboardButton(text="💰 کیف پول")],
+        [KeyboardButton(text="👤 حساب کاربری"), KeyboardButton(text="📋 مدیریت اشتراک‌ها")],
+        [KeyboardButton(text="🎁 دعوت دوستان"), KeyboardButton(text="💡 آموزش‌ها")],
+        [KeyboardButton(text="👨‍💻 پشتیبانی")],
+    ],
+    resize_keyboard=True,
+)
+
+admin_main_kb = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [InlineKeyboardButton(text="🛍 مدیریت سرویس‌ها و تعرفه‌ها", callback_data="adm:pkgs")],
+        [InlineKeyboardButton(text="⚙️ روشن و خاموش کردن امکانات", callback_data="adm:features")],
+        [InlineKeyboardButton(text="💳 مدیریت پرداخت‌ها و شماره کارت", callback_data="adm:payments")],
+        [InlineKeyboardButton(text="📦 مدیریت سفارش‌ها و تحویل لینک", callback_data="adm:orders")],
+        [InlineKeyboardButton(text="👥 مدیریت کاربران", callback_data="adm:users")],
+        [InlineKeyboardButton(text="💰 کیف پول و تراکنش‌ها", callback_data="adm:wallet")],
+        [InlineKeyboardButton(text="🎁 کد تخفیف و زیرمجموعه‌گیری", callback_data="adm:promo")],
+        [InlineKeyboardButton(text="📊 گزارش فروش و آمار", callback_data="adm:stats")],
+        [InlineKeyboardButton(text="📢 پیام همگانی", callback_data="adm:broadcast")],
+        [InlineKeyboardButton(text="🛠 تنظیمات عمومی و پشتیبان‌گیری", callback_data="adm:settings")],
+        [InlineKeyboardButton(text="🔐 مدیریت مدیران و سطح دسترسی", callback_data="adm:admins")],
+    ]
+)
+
+
+def back_to_admin_kb():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")]]
+    )
+
+
+def admin_order_kb(order_id, status="pending"):
+    if status == "delivered":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 ارسال مجدد لینک", callback_data=f"link:{order_id}")]
+            ]
+        )
+    if status == "rejected":
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🔗 ارسال لینک اتصال", callback_data=f"link:{order_id}")]
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔗 ارسال لینک اتصال", callback_data=f"link:{order_id}"),
+                InlineKeyboardButton(text="❌ رد سفارش", callback_data=f"reject:{order_id}"),
+            ]
+        ]
+    )
+
+
+def calc_discount(code_raw, amount):
+    code = (code_raw or "").strip().upper()
+    if not code:
+        return None, 0, "کد تخفیف وارد نشده است."
+    with db() as c:
+        row = c.execute(
+            "SELECT code, discount_type, value, is_active FROM discounts WHERE UPPER(code)=?",
+            (code,),
+        ).fetchone()
+    if not row or row[3] != 1:
+        return None, 0, "کد تخفیف معتبر یا فعال نیست."
+    d_code, d_type, val, _ = row
+    if d_type == "percent":
+        disc = int(amount * val / 100)
+    else:
+        disc = int(val)
+    disc = max(0, min(disc, amount))
+    return d_code, disc, f"کد تخفیف {d_code} اعمال شد ({disc:,} تومان تخفیف)."
+
+
+async def start(message: Message, state: FSMContext):
+    await state.clear()
+    ref_id = None
+    parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1].startswith("ref_") and parts[1][4:].isdigit():
+        ref_id = int(parts[1][4:])
+
+    ensure_user(message.from_user, referrer_id=ref_id)
+    if is_blocked(message.from_user.id):
+        await message.answer("حساب شما در ربات مسدود شده است.")
+        return
+
+    await message.answer(
+        "به ربات <b>Arnik Vpn</b> خوش آمدید.\n\nاز منوی زیر گزینه موردنظرتان را انتخاب کنید.",
+        reply_markup=main_kb,
+    )
+
+
+async def cancel_cmd(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("عملیات جاری لغو شد.", reply_markup=main_kb)
+
+
+async def buy_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    ensure_user(message.from_user)
+    if not feature_enabled("feat_buy"):
+        await message.answer("امکان خرید سرویس در حال حاضر غیرفعال است.")
+        return
+
+    with db() as c:
+        pkgs = c.execute(
+            "SELECT id, volume, price FROM packages WHERE is_active=1 ORDER BY volume ASC"
+        ).fetchall()
+
+    if not pkgs:
+        await message.answer("در حال حاضر سرویس فعالی برای خرید ثبت نشده است.")
+        return
+
     rows = []
     row = []
-    for volume, price in PACKAGES:
-        row.append(InlineKeyboardButton(text=f"{volume} گیگ | {price:,} تومان", callback_data=f"buy:{volume}"))
+    lines = ["📦 <b>تعرفه سرویس حجمی</b>", "اعتبار زمانی: نامحدود", ""]
+    for pid, vol, price in pkgs:
+        lines.append(f"• {vol} گیگابایت: {price:,} تومان")
+        row.append(
+            InlineKeyboardButton(
+                text=f"{vol} گیگ | {price:,} تومان",
+                callback_data=f"pkg:{pid}",
+            )
+        )
         if len(row) == 2:
-            rows.append(row); row = []
-    if row: rows.append(row)
-    rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="back")])
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
 
-def admin_order_kb(order_id):
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔗 ارسال لینک اتصال", callback_data=f"link:{order_id}")]
-    ])
+    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
 
-async def start(message: Message):
-    await message.answer(
-        "به ربات <b>Arnik Vpn</b> خوش آمدید.\n\nاز منوی زیر سرویس موردنظرتان را انتخاب کنید.",
-        reply_markup=main_kb
+
+async def choose_package(call: CallbackQuery, state: FSMContext):
+    if is_blocked(call.from_user.id):
+        await call.answer("حساب مسدود است.", show_alert=True)
+        return
+    if not feature_enabled("feat_buy"):
+        await call.answer("خرید سرویس غیرفعال است.", show_alert=True)
+        return
+
+    pid = int(call.data.split(":")[1])
+    with db() as c:
+        pkg = c.execute(
+            "SELECT id, volume, price, is_active FROM packages WHERE id=?",
+            (pid,),
+        ).fetchone()
+    if not pkg or pkg[3] != 1:
+        await call.answer("این سرویس دیگر موجود نیست.", show_alert=True)
+        return
+
+    await state.update_data(
+        pkg_id=pkg[0],
+        volume=pkg[1],
+        orig_amount=pkg[2],
+        final_amount=pkg[2],
+        discount_code=None,
+        discount_amount=0,
     )
+    await show_checkout_summary(call.message, state)
+    await call.answer()
 
-async def buy_menu(message: Message):
-    lines = ["📦 تعرفه سرویس حجمی", "اعتبار زمانی: نامحدود", ""]
-    lines += [f"• {v} گیگابایت: {p:,} تومان" for v, p in PACKAGES]
-    await message.answer("\n".join(lines), reply_markup=packages_kb())
 
-async def choose_package(call: CallbackQuery, state: FSMContext, bot: Bot):
-    volume = int(call.data.split(":")[1])
-    price = dict(PACKAGES)[volume]
-    card = get_setting("bank_details", "")
-    if not card:
-        await call.message.answer("اطلاعات پرداخت هنوز توسط مدیر تنظیم نشده است. لطفاً بعداً مراجعه کنید.")
+async def show_checkout_summary(msg: Message, state: FSMContext):
+    data = await state.get_data()
+    vol = data["volume"]
+    orig = data["orig_amount"]
+    disc_amt = data.get("discount_amount", 0)
+    final = max(0, orig - disc_amt)
+    d_code = data.get("discount_code")
+    bal = get_balance(msg.chat.id)
+
+    lines = [
+        "🧾 <b>پیش‌فاکتور سفارش</b>",
+        f"حجم: {vol} گیگابایت",
+        f"مبلغ اصلی: {orig:,} تومان",
+    ]
+    if d_code:
+        lines.append(f"کد تخفیف ({d_code}): -{disc_amt:,} تومان")
+    lines += [
+        f"مبلغ قابل پرداخت: <b>{final:,} تومان</b>",
+        f"موجودی کیف پول شما: {bal:,} تومان",
+        "",
+        "روش پرداخت را انتخاب کنید:",
+    ]
+
+    btns = []
+    if feature_enabled("feat_discount") and not d_code:
+        btns.append([InlineKeyboardButton(text="🎁 وارد کردن کد تخفیف", callback_data="checkout:disc")])
+    if feature_enabled("feat_wallet") and bal >= final:
+        btns.append([InlineKeyboardButton(text="💰 پرداخت از کیف پول", callback_data="checkout:wallet")])
+    if feature_enabled("feat_card_pay"):
+        btns.append([InlineKeyboardButton(text="💳 پرداخت کارت‌به‌کارت و ارسال رسید", callback_data="checkout:card")])
+
+    if not btns:
+        await msg.answer("در حال حاضر هیچ روش پرداخت فعالی برای این سفارش در دسترس نیست.")
+        return
+
+    await msg.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=btns))
+
+
+async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
+    action = call.data.split(":")[1]
+    data = await state.get_data()
+    if not data or "volume" not in data:
+        await call.answer("اطلاعات سفارش منقضی شده؛ دوباره سرویس را انتخاب کنید.", show_alert=True)
+        return
+
+    if action == "disc":
+        if not feature_enabled("feat_discount"):
+            await call.answer("کد تخفیف غیرفعال است.", show_alert=True)
+            return
+        await state.set_state(UserFlow.waiting_discount)
+        await call.message.answer("کد تخفیف خود را ارسال کنید (یا /cancel برای لغو):")
         await call.answer()
         return
-    await state.update_data(volume=volume, amount=price)
-    await state.set_state(UserFlow.waiting_receipt)
-    await call.message.answer(
-        f"🧾 <b>پیش‌فاکتور سفارش</b>\n"
-        f"حجم: {volume} گیگابایت\nمبلغ: {price:,} تومان\n"
-        f"اعتبار زمانی: نامحدود\n\n"
-        f"💳 اطلاعات واریز:\n<code>{card}</code>\n\n"
-        "پس از واریز، لطفاً عکس رسید پرداخت را همین‌جا ارسال کنید."
-    )
-    await call.answer()
+
+    final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
+    user = call.from_user
+
+    if action == "wallet":
+        if not feature_enabled("feat_wallet"):
+            await call.answer("کیف پول غیرفعال است.", show_alert=True)
+            return
+        bal = get_balance(user.id)
+        if bal < final:
+            await call.answer("موجودی کیف پول کافی نیست.", show_alert=True)
+            return
+
+        with db() as c:
+            cur = c.execute(
+                """INSERT INTO orders(user_id, username, first_name, package_id, volume, amount,
+                                   discount_code, discount_amount, pay_method, status, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,'pending',?)""",
+                (
+                    user.id,
+                    user.username or "",
+                    user.first_name or "",
+                    data["pkg_id"],
+                    data["volume"],
+                    final,
+                    data.get("discount_code"),
+                    data.get("discount_amount", 0),
+                    "wallet",
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+            order_id = cur.lastrowid
+            c.commit()
+
+        add_balance(user.id, -final, "order_pay", f"پرداخت سفارش #{order_id}")
+        await state.clear()
+        await call.message.answer(
+            f"✅ مبلغ {final:,} تومان از کیف پول شما کسر و سفارش <b>#{order_id}</b> ثبت شد. لینک اتصال پس از تایید مدیر ارسال می‌شود.",
+            reply_markup=main_kb,
+        )
+        await notify_admins_order(bot, user, order_id, data["volume"], final, "کیف پول", None)
+        await call.answer()
+        return
+
+    if action == "card":
+        if not feature_enabled("feat_card_pay"):
+            await call.answer("پرداخت کارت‌به‌کارت غیرفعال است.", show_alert=True)
+            return
+        card = get_setting("bank_details", "")
+        if not card:
+            await call.message.answer("اطلاعات کارت هنوز توسط مدیر تنظیم نشده است.")
+            await call.answer()
+            return
+        await state.set_state(UserFlow.waiting_receipt)
+        await call.message.answer(
+            f"💳 اطلاعات واریز برای سفارش ({final:,} تومان):\n<code>{card}</code>\n\n"
+            "لطفاً عکس رسید پرداخت را همین‌جا ارسال کنید (یا /cancel برای لغو):"
+        )
+        await call.answer()
+
+
+async def apply_discount_msg(message: Message, state: FSMContext):
+    data = await state.get_data()
+    orig = data.get("orig_amount", 0)
+    d_code, disc_amt, msg_text = calc_discount(message.text, orig)
+    if not d_code:
+        await message.answer(f"{msg_text}\nکد دیگری وارد کنید یا /cancel بزنید.")
+        return
+    await state.update_data(discount_code=d_code, discount_amount=disc_amt)
+    await state.set_state(None)
+    await message.answer(f"✅ {msg_text}")
+    await show_checkout_summary(message, state)
+
 
 async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
     if not message.photo:
-        await message.answer("لطفاً تصویر رسید واریز را به‌صورت عکس ارسال کنید.")
+        await message.answer("لطفاً تصویر رسید را به‌صورت عکس ارسال کنید یا /cancel بزنید.")
         return
     data = await state.get_data()
-    volume, amount = data["volume"], data["amount"]
+    final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
     user = message.from_user
+    file_id = message.photo[-1].file_id
+
     with db() as c:
         cur = c.execute(
-            "INSERT INTO orders(user_id,username,first_name,volume,amount,receipt_file_id,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (user.id, user.username or "", user.first_name or "", volume, amount,
-             message.photo[-1].file_id, "pending", datetime.utcnow().isoformat())
+            """INSERT INTO orders(user_id, username, first_name, package_id, volume, amount,
+                               discount_code, discount_amount, pay_method, receipt_file_id, status, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+            (
+                user.id,
+                user.username or "",
+                user.first_name or "",
+                data["pkg_id"],
+                data["volume"],
+                final,
+                data.get("discount_code"),
+                data.get("discount_amount", 0),
+                "card",
+                file_id,
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
         order_id = cur.lastrowid
         c.commit()
+
     await state.clear()
-    await message.answer("✅ رسید شما دریافت شد. پس از بررسی پرداخت، لینک اتصال برایتان ارسال می‌شود.", reply_markup=main_kb)
-    for admin_id in ADMIN_IDS:
+    await message.answer(
+        f"✅ رسید سفارش <b>#{order_id}</b> ثبت شد. پس از بررسی پرداخت، لینک اتصال ارسال می‌شود.",
+        reply_markup=main_kb,
+    )
+    await notify_admins_order(bot, user, order_id, data["volume"], final, "کارت‌به‌کارت", file_id)
+
+
+async def notify_admins_order(bot: Bot, user, order_id, volume, amount, pay_label, photo_id):
+    caption = (
+        f"🛒 <b>سفارش جدید #{order_id}</b>\n"
+        f"کاربر: {user.full_name} (<code>{user.id}</code>)\n"
+        f"نام کاربری: @{user.username or 'ندارد'}\n"
+        f"حجم: {volume} گیگابایت\n"
+        f"مبلغ: {amount:,} تومان\n"
+        f"روش پرداخت: {pay_label}\n"
+        f"وضعیت: {STATUS_LABELS['pending']}"
+    )
+    for aid in get_all_admin_ids():
+        try:
+            if photo_id:
+                await bot.send_photo(aid, photo_id, caption=caption, reply_markup=admin_order_kb(order_id, "pending"))
+            else:
+                await bot.send_message(aid, caption, reply_markup=admin_order_kb(order_id, "pending"))
+        except Exception:
+            pass
+
+
+async def wallet_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    ensure_user(message.from_user)
+    if not feature_enabled("feat_wallet"):
+        await message.answer("کیف پول در حال حاضر غیرفعال است.")
+        return
+
+    bal = get_balance(message.from_user.id)
+    with db() as c:
+        txs = c.execute(
+            "SELECT amount, tx_type, description, created_at FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT 5",
+            (message.from_user.id,),
+        ).fetchall()
+
+    lines = [
+        "💰 <b>کیف پول شما</b>",
+        f"موجودی فعلی: <b>{bal:,} تومان</b>",
+        "",
+        "آخرین تراکنش‌ها:",
+    ]
+    if not txs:
+        lines.append("• تراکنشی ثبت نشده است.")
+    else:
+        for amt, _, desc, _ in txs:
+            sign = "+" if amt >= 0 else ""
+            lines.append(f"• {sign}{amt:,} تومان — {desc or 'تراکنش'}")
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="➕ درخواست شارژ کیف پول", callback_data="wallet:topup")]]
+    )
+    await message.answer("\n".join(lines), reply_markup=kb)
+
+
+async def wallet_topup_start(call: CallbackQuery, state: FSMContext):
+    if not feature_enabled("feat_wallet") or not feature_enabled("feat_card_pay"):
+        await call.answer("امکان شارژ در حال حاضر غیرفعال است.", show_alert=True)
+        return
+    card = get_setting("bank_details", "")
+    if not card:
+        await call.answer("اطلاعات کارت تنظیم نشده است.", show_alert=True)
+        return
+    await state.set_state(UserFlow.waiting_topup_amount)
+    await call.message.answer("مبلغ شارژ موردنظر را به تومان (فقط عدد) وارد کنید یا /cancel بزنید:")
+    await call.answer()
+
+
+async def wallet_topup_amount(message: Message, state: FSMContext):
+    raw = (message.text or "").replace(",", "").strip()
+    if not raw.isdigit() or int(raw) < 1000:
+        await message.answer("لطفاً مبلغ معتبر به تومان (حداقل ۱۰۰۰) وارد کنید:")
+        return
+    amount = int(raw)
+    await state.update_data(topup_amount=amount)
+    await state.set_state(UserFlow.waiting_topup_receipt)
+    card = get_setting("bank_details", "")
+    await message.answer(
+        f"مبلغ <b>{amount:,} تومان</b> را به حساب زیر واریز و عکس رسید را ارسال کنید:\n\n<code>{card}</code>"
+    )
+
+
+async def wallet_topup_receipt(message: Message, state: FSMContext, bot: Bot):
+    if not message.photo:
+        await message.answer("لطفاً عکس رسید را ارسال کنید یا /cancel بزنید.")
+        return
+    data = await state.get_data()
+    amount = data["topup_amount"]
+    user = message.from_user
+    await state.clear()
+    await message.answer("✅ درخواست شارژ و رسید شما برای مدیر ارسال شد.", reply_markup=main_kb)
+
+    for aid in get_all_admin_ids():
         try:
             await bot.send_photo(
-                admin_id, message.photo[-1].file_id,
-                caption=(f"🛒 <b>سفارش جدید #{order_id}</b>\n"
-                         f"کاربر: {user.full_name}\nشناسه: <code>{user.id}</code>\n"
-                         f"نام کاربری: @{user.username or 'ندارد'}\n"
-                         f"حجم: {volume} گیگابایت\nمبلغ: {amount:,} تومان\n"
-                         f"وضعیت: در انتظار بررسی"),
-                reply_markup=admin_order_kb(order_id)
+                aid,
+                message.photo[-1].file_id,
+                caption=(
+                    f"💳 <b>درخواست شارژ کیف پول</b>\n"
+                    f"کاربر: {user.full_name} (<code>{user.id}</code>)\n"
+                    f"مبلغ: <b>{amount:,} تومان</b>\n"
+                    f"برای شارژ از پنل مدیریت -> کیف پول و تراکنش‌ها اقدام کنید."
+                ),
             )
         except Exception:
             pass
 
-async def admin_panel(message: Message):
+
+async def user_orders_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    ensure_user(message.from_user)
+    with db() as c:
+        rows = c.execute(
+            """SELECT id, volume, amount, status, connection_link, reject_reason
+               FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10""",
+            (message.from_user.id,),
+        ).fetchall()
+
+    if not rows:
+        await message.answer("هنوز سفارشی ثبت نکرده‌اید.")
+        return
+
+    blocks = ["📋 <b>سفارش‌ها و اشتراک‌های اخیر شما</b>\n"]
+    for oid, vol, amt, status, link, reason in rows:
+        line = f"• سفارش <b>#{oid}</b> — {vol} گیگ | {amt:,} تومان\n  وضعیت: {STATUS_LABELS.get(status, status)}"
+        if status == "delivered" and link:
+            line += f"\n  🔗 لینک اتصال: <code>{link}</code>"
+        elif status == "rejected" and reason:
+            line += f"\n  📝 دلیل: {reason}"
+        blocks.append(line)
+
+    await message.answer("\n\n".join(blocks))
+
+
+async def referral_menu(message: Message, state: FSMContext, bot: Bot):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    ensure_user(message.from_user)
+    if not feature_enabled("feat_referral"):
+        await message.answer("سیستم زیرمجموعه‌گیری در حال حاضر غیرفعال است.")
+        return
+
+    me = await bot.get_me()
+    ref_pct = get_setting("referral_percent", "10")
+    with db() as c:
+        ref_count = c.execute(
+            "SELECT COUNT(*) FROM users WHERE referrer_id=?",
+            (message.from_user.id,),
+        ).fetchone()[0]
+
+    link = f"https://t.me/{me.username}?start=ref_{message.from_user.id}"
+    await message.answer(
+        f"🎁 <b>زیرمجموعه‌گیری و دعوت دوستان</b>\n\n"
+        f"درصد پورسانت کیف پول از خرید دوستان: <b>{ref_pct}%</b>\n"
+        f"تعداد دعوت‌شده‌ها: <b>{ref_count}</b>\n\n"
+        f"لینک دعوت شما:\n<code>{link}</code>"
+    )
+
+
+async def account_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    ensure_user(message.from_user)
+    bal = get_balance(message.from_user.id)
+    await message.answer(
+        f"👤 <b>حساب کاربری</b>\n"
+        f"نام: {message.from_user.full_name}\n"
+        f"شناسه عددی: <code>{message.from_user.id}</code>\n"
+        f"موجودی کیف پول: <b>{bal:,} تومان</b>"
+    )
+
+
+async def guide_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer(get_setting("guide_text"))
+
+
+async def support_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer(get_setting("support_text"))
+
+
+# ------------------ پنل مدیریت ------------------ #
+
+async def admin_panel(message: Message, state: FSMContext):
+    await state.clear()
     if not is_admin(message.from_user.id):
         await message.answer("شما دسترسی مدیر ندارید.")
         return
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💳 تغییر شماره کارت/حساب", callback_data="setcard")],
-        [InlineKeyboardButton(text="📋 سفارش‌های اخیر", callback_data="orders")]
-    ])
-    await message.answer("پنل مدیریت Arnik Vpn", reply_markup=kb)
+    await message.answer("🛠 <b>پنل مدیریت Arnik Vpn</b>\nیک بخش را انتخاب کنید:", reply_markup=admin_main_kb)
+
 
 async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
     if not is_admin(call.from_user.id):
-        await call.answer("دسترسی ندارید.", show_alert=True); return
-    if call.data == "setcard":
+        await call.answer("دسترسی ندارید.", show_alert=True)
+        return
+
+    data = call.data
+
+    if data == "adm:home":
+        await state.clear()
+        await call.message.edit_text("🛠 <b>پنل مدیریت Arnik Vpn</b>\nیک بخش را انتخاب کنید:", reply_markup=admin_main_kb)
+        await call.answer()
+        return
+
+    if data == "adm:pkgs":
+        with db() as c:
+            pkgs = c.execute("SELECT id, volume, price, is_active FROM packages ORDER BY volume ASC").fetchall()
+        lines = ["🛍 <b>مدیریت سرویس‌ها و تعرفه‌ها</b>\n"]
+        kb_rows = []
+        for pid, vol, price, active in pkgs:
+            st = "فعال" if active else "غیرفعال"
+            lines.append(f"• #{pid} — {vol} گیگ | {price:,} تومان ({st})")
+            kb_rows.append([
+                InlineKeyboardButton(text=f"✏️ ویرایش #{pid}", callback_data=f"pkg:edit:{pid}"),
+                InlineKeyboardButton(text=f"🗑 حذف #{pid}", callback_data=f"pkg:del:{pid}"),
+            ])
+        kb_rows.append([InlineKeyboardButton(text="➕ افزودن سرویس جدید", callback_data="pkg:add")])
+        kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")])
+        await call.message.edit_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=kb_rows))
+        await call.answer()
+        return
+
+    if data == "pkg:add":
+        await state.set_state(AdminFlow.waiting_add_pkg)
+        await call.message.answer("حجم و قیمت را با فاصله وارد کنید (مثال: <code>200 550000</code>) یا /cancel بزنید:")
+        await call.answer()
+        return
+
+    if data.startswith("pkg:edit:"):
+        pid = int(data.split(":")[2])
+        await state.update_data(edit_pkg_id=pid)
+        await state.set_state(AdminFlow.waiting_edit_pkg)
+        await call.message.answer(
+            f"حجم جدید و قیمت جدید سرویس #{pid} را با فاصله وارد کنید (مثال: <code>50 140000</code>) یا /cancel بزنید:"
+        )
+        await call.answer()
+        return
+
+    if data.startswith("pkg:del:"):
+        pid = int(data.split(":")[2])
+        with db() as c:
+            c.execute("DELETE FROM packages WHERE id=?", (pid,))
+            c.commit()
+        await call.answer("سرویس حذف شد.")
+        call.data = "adm:pkgs"
+        await admin_callback(call, state, bot)
+        return
+
+    if data == "adm:features":
+        rows = []
+        for key, label in FEATURE_LABELS.items():
+            enabled = feature_enabled(key)
+            icon = "✅ روشن" if enabled else "⛔️ خاموش"
+            rows.append([InlineKeyboardButton(text=f"{label}: {icon}", callback_data=f"feat:toggle:{key}")])
+        rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")])
+        await call.message.edit_text("⚙️ <b>روشن و خاموش کردن امکانات</b>", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        await call.answer()
+        return
+
+    if data.startswith("feat:toggle:"):
+        key = data.split(":")[2]
+        cur_val = "0" if feature_enabled(key) else "1"
+        set_setting(key, cur_val)
+        await call.answer("وضعیت تغییر کرد.")
+        call.data = "adm:features"
+        await admin_callback(call, state, bot)
+        return
+
+    if data == "adm:payments":
+        card = get_setting("bank_details", "تنظیم نشده")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="✏️ تنظیم/تغییر شماره کارت", callback_data="setcard")],
+                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+            ]
+        )
+        await call.message.edit_text(
+            f"💳 <b>مدیریت پرداخت‌ها و شماره کارت</b>\n\nاطلاعات فعلی:\n<code>{card}</code>",
+            reply_markup=kb,
+        )
+        await call.answer()
+        return
+
+    if data == "setcard":
         await state.set_state(AdminFlow.waiting_card)
-        await call.message.answer("شماره کارت یا اطلاعات حساب جدید را در یک پیام ارسال کنید.")
-    elif call.data == "orders":
+        await call.message.answer("اطلاعات کارت یا حساب جدید را در یک پیام ارسال کنید یا /cancel بزنید:")
+        await call.answer()
+        return
+
+    if data == "adm:orders":
         with db() as c:
-            rows = c.execute("SELECT id,user_id,volume,amount,status FROM orders ORDER BY id DESC LIMIT 10").fetchall()
+            rows = c.execute(
+                "SELECT id, user_id, volume, amount, pay_method, status FROM orders ORDER BY id DESC LIMIT 10"
+            ).fetchall()
         if not rows:
-            await call.message.answer("هنوز سفارشی ثبت نشده است.")
+            await call.message.answer("سفارشی ثبت نشده است.", reply_markup=back_to_admin_kb())
         else:
-            for oid, uid, vol, amt, status in rows:
+            for oid, uid, vol, amt, pm, status in rows:
                 await call.message.answer(
-                    f"سفارش #{oid}\nکاربر: {uid}\nحجم: {vol} گیگ\nمبلغ: {amt:,} تومان\nوضعیت: {status}",
-                    reply_markup=admin_order_kb(oid)
+                    f"📦 سفارش <b>#{oid}</b> | کاربر: <code>{uid}</code>\n"
+                    f"حجم: {vol} گیگ | مبلغ: {amt:,} تومان | روش: {pm}\n"
+                    f"وضعیت: {STATUS_LABELS.get(status, status)}",
+                    reply_markup=admin_order_kb(oid, status),
                 )
-    elif call.data.startswith("link:"):
-        order_id = int(call.data.split(":")[1])
+            await call.message.answer("بازگشت به منو:", reply_markup=back_to_admin_kb())
+        await call.answer()
+        return
+
+    if data.startswith("link:"):
+        order_id = int(data.split(":")[1])
         with db() as c:
-            row = c.execute("SELECT user_id,status FROM orders WHERE id=?", (order_id,)).fetchone()
+            row = c.execute("SELECT user_id FROM orders WHERE id=?", (order_id,)).fetchone()
         if not row:
-            await call.message.answer("سفارش پیدا نشد.")
+            await call.message.answer("سفارش یافت نشد.")
         else:
             await state.update_data(order_id=order_id, customer_id=row[0])
             await state.set_state(AdminFlow.waiting_link)
-            await call.message.answer(f"لینک اتصال سفارش #{order_id} را در پیام بعدی ارسال کنید.")
+            await call.message.answer(f"لینک اتصال سفارش #{order_id} را ارسال کنید یا /cancel بزنید:")
+        await call.answer()
+        return
+
+    if data.startswith("reject:"):
+        order_id = int(data.split(":")[1])
+        with db() as c:
+            row = c.execute("SELECT user_id FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            await call.message.answer("سفارش یافت نشد.")
+        else:
+            await state.update_data(order_id=order_id, customer_id=row[0])
+            await state.set_state(AdminFlow.waiting_reject_reason)
+            await call.message.answer(f"دلیل رد سفارش #{order_id} را بنویسید (یا کلمه <code>بدون توضیح</code> را بفرستید):")
+        await call.answer()
+        return
+
+    if data == "adm:users":
+        await state.set_state(AdminFlow.waiting_user_lookup)
+        await call.message.answer("شناسه عددی کاربر تلگرام را ارسال کنید یا /cancel بزنید:", reply_markup=back_to_admin_kb())
+        await call.answer()
+        return
+
+    if data.startswith("usr:block:"):
+        uid = int(data.split(":")[2])
+        with db() as c:
+            cur = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
+            new_val = 0 if (cur and cur[0] == 1) else 1
+            c.execute("UPDATE users SET is_blocked=? WHERE user_id=?", (new_val, uid))
+            c.commit()
+        await call.answer("وضعیت مسدودی کاربر تغییر کرد.")
+        await show_user_card(call.message, uid)
+        return
+
+    if data.startswith("usr:bal:"):
+        uid = int(data.split(":")[2])
+        await state.update_data(target_user_id=uid)
+        await state.set_state(AdminFlow.waiting_user_bal_delta)
+        await call.message.answer(
+            f"مقدار تغییر موجودی برای کاربر <code>{uid}</code> را به تومان وارد کنید (مثلاً <code>50000</code> یا <code>-20000</code>):"
+        )
+        await call.answer()
+        return
+
+    if data == "adm:wallet":
+        with db() as c:
+            txs = c.execute(
+                "SELECT id, user_id, amount, tx_type, description FROM transactions ORDER BY id DESC LIMIT 10"
+            ).fetchall()
+        lines = ["💰 <b>تراکنش‌های اخیر کیف پول</b>\n"]
+        if not txs:
+            lines.append("تراکنشی ثبت نشده است.")
+        else:
+            for tid, uid, amt, _, desc in txs:
+                sign = "+" if amt >= 0 else ""
+                lines.append(f"• #{tid} | کاربر <code>{uid}</code> | {sign}{amt:,} تومان ({desc or '-'})")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="💳 شارژ/کسر موجودی کاربر", callback_data="adm:users")],
+                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+            ]
+        )
+        await call.message.edit_text("\n".join(lines), reply_markup=kb)
+        await call.answer()
+        return
+
+    if data == "adm:promo":
+        ref_pct = get_setting("referral_percent", "10")
+        with db() as c:
+            codes = c.execute("SELECT code, discount_type, value, is_active FROM discounts").fetchall()
+        lines = [
+            "🎁 <b>کد تخفیف و زیرمجموعه‌گیری</b>",
+            f"پورسانت زیرمجموعه: <b>{ref_pct}%</b>",
+            "",
+            "کدهای تخفیف:",
+        ]
+        if not codes:
+            lines.append("• کدی ثبت نشده است.")
+        else:
+            for code, dtype, val, act in codes:
+                unit = "%" if dtype == "percent" else " تومان"
+                st = "فعال" if act else "غیرفعال"
+                lines.append(f"• <code>{code}</code>: {val}{unit} ({st})")
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="➕ افزودن کد تخفیف", callback_data="promo:add_disc")],
+                [InlineKeyboardButton(text="⚙️ تنظیم درصد زیرمجموعه", callback_data="promo:set_ref")],
+                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+            ]
+        )
+        await call.message.edit_text("\n".join(lines), reply_markup=kb)
+        await call.answer()
+        return
+
+    if data == "promo:add_disc":
+        await state.set_state(AdminFlow.waiting_discount_create)
+        await call.message.answer(
+            "کد، نوع (<code>percent</code> یا <code>fixed</code>) و مقدار را با فاصله وارد کنید:\n"
+            "مثال درصدی: <code>OFF20 percent 20</code>\nمثال مبلغی: <code>SAVE10 fixed 10000</code>"
+        )
+        await call.answer()
+        return
+
+    if data == "promo:set_ref":
+        await state.set_state(AdminFlow.waiting_ref_percent)
+        await call.message.answer("درصد پورسانت زیرمجموعه را وارد کنید (مثال: <code>10</code>):")
+        await call.answer()
+        return
+
+    if data == "adm:stats":
+        with db() as c:
+            u_cnt = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            o_cnt = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+            del_cnt = c.execute("SELECT COUNT(*) FROM orders WHERE status='delivered'").fetchone()[0]
+            rev = c.execute("SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status='delivered'").fetchone()[0]
+            tot_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
+        text = (
+            "📊 <b>گزارش فروش و آمار</b>\n\n"
+            f"• تعداد کاربران: <b>{u_cnt:,}</b>\n"
+            f"• کل سفارش‌ها: <b>{o_cnt:,}</b>\n"
+            f"• سفارش‌های تحویل‌شده: <b>{del_cnt:,}</b>\n"
+            f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>\n"
+            f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>"
+        )
+        await call.message.edit_text(text, reply_markup=back_to_admin_kb())
+        await call.answer()
+        return
+
+    if data == "adm:broadcast":
+        await state.set_state(AdminFlow.waiting_broadcast)
+        await call.message.answer("متن پیام همگانی را ارسال کنید تا برای کاربران فرستاده شود یا /cancel بزنید:")
+        await call.answer()
+        return
+
+    if data == "adm:settings":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="💾 دریافت بکاپ دیتابیس", callback_data="set:backup")],
+                [InlineKeyboardButton(text="✏️ ویرایش متن پشتیبانی", callback_data="set:support")],
+                [InlineKeyboardButton(text="✏️ ویرایش متن آموزش", callback_data="set:guide")],
+                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+            ]
+        )
+        await call.message.edit_text("🛠 <b>تنظیمات عمومی و پشتیبان‌گیری</b>", reply_markup=kb)
+        await call.answer()
+        return
+
+    if data == "set:backup":
+        try:
+            with open(DB_PATH, "rb") as f:
+                raw_bytes = f.read()
+            fname = f"backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.sqlite3"
+            await call.message.answer_document(BufferedInputFile(raw_bytes, filename=fname), caption="💾 فایل پشتیبان دیتابیس")
+        except Exception as e:
+            await call.message.answer(f"خطا در تهیه بکاپ: {e}")
+        await call.answer()
+        return
+
+    if data == "set:support":
+        await state.set_state(AdminFlow.waiting_support_text)
+        await call.message.answer("متن جدید بخش پشتیبانی را ارسال کنید:")
+        await call.answer()
+        return
+
+    if data == "set:guide":
+        await state.set_state(AdminFlow.waiting_guide_text)
+        await call.message.answer("متن جدید بخش آموزش را ارسال کنید:")
+        await call.answer()
+        return
+
+    if data == "adm:admins":
+        all_ids = sorted(get_all_admin_ids())
+        id_lines = "\n".join(f"• <code>{aid}</code>" for aid in all_ids) or "هیچ مدیری ثبت نشده"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="➕ افزودن مدیر جدید", callback_data="adm:add_admin")],
+                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+            ]
+        )
+        await call.message.edit_text(f"🔐 <b>مدیریت مدیران و سطح دسترسی</b>\n\nمدیران فعلی:\n{id_lines}", reply_markup=kb)
+        await call.answer()
+        return
+
+    if data == "adm:add_admin":
+        await state.set_state(AdminFlow.waiting_add_admin)
+        await call.message.answer("شناسه عددی تلگرام مدیر جدید را ارسال کنید:")
+        await call.answer()
+        return
+
     await call.answer()
 
-async def save_card(message: Message, state: FSMContext):
-    if not is_admin(message.from_user.id): return
-    set_setting("bank_details", message.text.strip())
-    await state.clear()
-    await message.answer("✅ اطلاعات حساب با موفقیت تغییر کرد.")
 
-async def send_link(message: Message, state: FSMContext, bot: Bot):
-    if not is_admin(message.from_user.id): return
-    data = await state.get_data()
-    link = (message.text or "").strip()
-    if not link:
-        await message.answer("لطفاً لینک را به‌صورت متن ارسال کنید.")
+async def show_user_card(message: Message, uid: int):
+    with db() as c:
+        row = c.execute(
+            "SELECT user_id, username, first_name, balance, is_blocked FROM users WHERE user_id=?",
+            (uid,),
+        ).fetchone()
+    if not row:
+        await message.answer("کاربری با این شناسه یافت نشد.", reply_markup=back_to_admin_kb())
         return
-    customer_id, order_id = data["customer_id"], data["order_id"]
-    try:
-        await bot.send_message(customer_id, f"✅ پرداخت شما بررسی و تأیید شد.\n\n🔗 لینک اتصال شما:\n{link}")
-        with db() as c:
-            c.execute("UPDATE orders SET status='delivered', connection_link=? WHERE id=?", (link, order_id))
-            c.commit()
-        await message.answer(f"✅ لینک سفارش #{order_id} برای مشتری ارسال شد.")
-        await state.clear()
-    except Exception as e:
-        await message.answer(f"ارسال لینک انجام نشد. خطا: {e}")
+    _, uname, fname, bal, blocked = row
+    st_block = "مسدود" if blocked else "آزاد"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🔄 تغییر وضعیت مسدودی ({st_block})", callback_data=f"usr:block:{uid}")],
+            [InlineKeyboardButton(text="💰 شارژ / کسر موجودی", callback_data=f"usr:bal:{uid}")],
+            [InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")],
+        ]
+    )
+    await message.answer(
+        f"👤 <b>اطلاعات کاربر</b>\n"
+        f"شناسه: <code>{uid}</code>\n"
+        f"نام: {fname or '-'}\n"
+        f"نام کاربری: @{uname or 'ندارد'}\n"
+        f"موجودی کیف پول: <b>{bal:,} تومان</b>\n"
+        f"وضعیت حساب: <b>{st_block}</b>",
+        reply_markup=kb,
+    )
 
-async def generic_menu(message: Message):
-    if message.text == "💰 کیف پول":
-        await message.answer("کیف پول فعلاً فعال نیست. خرید سرویس از بخش خرید انجام می‌شود.")
-    elif message.text == "👤 حساب کاربری":
-        await message.answer(f"شناسه تلگرام شما: {message.from_user.id}")
-    elif message.text == "📋 مدیریت اشتراک‌ها":
-        await message.answer("برای مشاهده اشتراک‌ها، پس از تحویل سرویس از پشتیبانی پیگیری کنید.")
-    elif message.text == "💡 آموزش‌ها":
-        await message.answer("آموزش‌ها به‌زودی اضافه می‌شوند.")
-    elif message.text == "👨‍💻 پشتیبانی":
-        await message.answer("برای پشتیبانی با مدیر ربات در ارتباط باشید.")
+
+async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
+    if not is_admin(message.from_user.id):
+        return
+    cur_state = await state.get_state()
+    txt = (message.text or "").strip()
+
+    if cur_state == AdminFlow.waiting_card.state:
+        set_setting("bank_details", txt)
+        await state.clear()
+        await message.answer("✅ اطلاعات حساب ذخیره شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_link.state:
+        data = await state.get_data()
+        oid, cid = data["order_id"], data["customer_id"]
+        try:
+            await bot.send_message(cid, f"✅ سفارش <b>#{oid}</b> تایید و تحویل شد.\n\n🔗 لینک اتصال:\n<code>{txt}</code>")
+            with db() as c:
+                ord_row = c.execute(
+                    "SELECT user_id, amount, status FROM orders WHERE id=?",
+                    (oid,),
+                ).fetchone()
+                c.execute(
+                    "UPDATE orders SET status='delivered', connection_link=?, reject_reason=NULL WHERE id=?",
+                    (txt, oid),
+                )
+                c.commit()
+
+            # پورسانت زیرمجموعه در اولین تحویل موفق
+            if ord_row and ord_row[2] != "delivered" and feature_enabled("feat_referral"):
+                pct = int(get_setting("referral_percent", "10") or "10")
+                bonus = int(ord_row[1] * pct / 100)
+                if bonus > 0:
+                    with db() as c:
+                        ref_row = c.execute("SELECT referrer_id FROM users WHERE user_id=?", (ord_row[0],)).fetchone()
+                    if ref_row and ref_row[0]:
+                        add_balance(ref_row[0], bonus, "referral", f"پورسانت زیرمجموعه سفارش #{oid}")
+
+            await message.answer(f"✅ لینک سفارش #{oid} ارسال شد.", reply_markup=back_to_admin_kb())
+            await state.clear()
+        except Exception as e:
+            await message.answer(f"خطا در ارسال لینک: {e}")
+        return
+
+    if cur_state == AdminFlow.waiting_reject_reason.state:
+        data = await state.get_data()
+        oid, cid = data["order_id"], data["customer_id"]
+        reason = None if txt == "بدون توضیح" else txt
+        with db() as c:
+            c.execute("UPDATE orders SET status='rejected', reject_reason=? WHERE id=?", (reason, oid))
+            c.commit()
+        msg_u = f"❌ سفارش <b>#{oid}</b> رد شد." + (f"\nدلیل: {reason}" if reason else "")
+        try:
+            await bot.send_message(cid, msg_u)
+        except Exception:
+            pass
+        await message.answer(f"❌ سفارش #{oid} رد شد.", reply_markup=back_to_admin_kb())
+        await state.clear()
+        return
+
+    if cur_state == AdminFlow.waiting_add_pkg.state:
+        parts = txt.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("فرمت صحیح: <code>حجم قیمت</code> (مثال: <code>100 300000</code>)")
+            return
+        with db() as c:
+            c.execute("INSERT INTO packages(volume, price, is_active) VALUES(?, ?, 1)", (int(parts[0]), int(parts[1])))
+            c.commit()
+        await state.clear()
+        await message.answer("✅ سرویس جدید اضافه شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_edit_pkg.state:
+        parts = txt.split()
+        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("فرمت صحیح: <code>حجم قیمت</code>")
+            return
+        pid = (await state.get_data())["edit_pkg_id"]
+        with db() as c:
+            c.execute("UPDATE packages SET volume=?, price=? WHERE id=?", (int(parts[0]), int(parts[1]), pid))
+            c.commit()
+        await state.clear()
+        await message.answer(f"✅ سرویس #{pid} ویرایش شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_discount_create.state:
+        parts = txt.split()
+        if len(parts) != 3 or parts[1] not in {"percent", "fixed"} or not parts[2].isdigit():
+            await message.answer("فرمت نامعتبر است. مثال: <code>OFF15 percent 15</code>")
+            return
+        code = parts[0].upper()
+        with db() as c:
+            c.execute(
+                "INSERT INTO discounts(code, discount_type, value, is_active) VALUES(?,?,?,1) "
+                "ON CONFLICT(code) DO UPDATE SET discount_type=excluded.discount_type, value=excluded.value, is_active=1",
+                (code, parts[1], int(parts[2])),
+            )
+            c.commit()
+        await state.clear()
+        await message.answer(f"✅ کد تخفیف <code>{code}</code> ذخیره شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_ref_percent.state:
+        if not txt.isdigit() or int(txt) < 0 or int(txt) > 100:
+            await message.answer("عدد بین ۰ تا ۱۰۰ وارد کنید:")
+            return
+        set_setting("referral_percent", txt)
+        await state.clear()
+        await message.answer(f"✅ درصد زیرمجموعه‌گیری روی {txt}% تنظیم شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_user_lookup.state:
+        if not txt.isdigit():
+            await message.answer("شناسه عددی وارد کنید:")
+            return
+        await state.clear()
+        await show_user_card(message, int(txt))
+        return
+
+    if cur_state == AdminFlow.waiting_user_bal_delta.state:
+        clean_num = txt.lstrip("-")
+        if not txt or not clean_num.isdigit():
+            await message.answer("عدد صحیح (مثبت یا منفی) وارد کنید:")
+            return
+        delta = int(txt)
+        uid = (await state.get_data())["target_user_id"]
+        add_balance(uid, delta, "admin_adjust", "تنظیم موجودی توسط مدیر")
+        await state.clear()
+        await message.answer("✅ موجودی کاربر به‌روزرسانی شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_broadcast.state:
+        await state.clear()
+        with db() as c:
+            uids = [r[0] for r in c.execute("SELECT user_id FROM users WHERE is_blocked=0").fetchall()]
+        sent = 0
+        for uid in uids:
+            try:
+                await bot.send_message(uid, txt)
+                sent += 1
+            except Exception:
+                pass
+        await message.answer(f"📢 پیام همگانی برای {sent} کاربر ارسال شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_support_text.state:
+        set_setting("support_text", txt)
+        await state.clear()
+        await message.answer("✅ متن پشتیبانی ذخیره شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_guide_text.state:
+        set_setting("guide_text", txt)
+        await state.clear()
+        await message.answer("✅ متن آموزش ذخیره شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_add_admin.state:
+        if not txt.isdigit():
+            await message.answer("شناسه عددی معتبر وارد کنید:")
+            return
+        with db() as c:
+            c.execute("INSERT OR IGNORE INTO admins(user_id, added_at) VALUES(?,?)", (int(txt), datetime.now(timezone.utc).isoformat()))
+            c.commit()
+        await state.clear()
+        await message.answer(f"✅ مدیر <code>{txt}</code> اضافه شد.", reply_markup=back_to_admin_kb())
+        return
+
 
 async def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
-    if not ADMIN_IDS:
-        raise RuntimeError("ADMIN_IDS تنظیم نشده است. شناسه عددی مدیر را وارد کنید.")
+    if not ENV_ADMIN_IDS:
+        raise RuntimeError("ADMIN_IDS تنظیم نشده است.")
     db()
+
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+
     dp.message.register(start, CommandStart())
+    dp.message.register(cancel_cmd, Command("cancel"))
     dp.message.register(admin_panel, Command("admin"))
-    dp.callback_query.register(choose_package, F.data.startswith("buy:"))
-    dp.callback_query.register(admin_callback, F.data.in_({"setcard", "orders"}) | F.data.startswith("link:"))
-    dp.callback_query.register(lambda c: c.answer(), F.data == "back")
-    dp.message.register(save_card, AdminFlow.waiting_card)
-    dp.message.register(send_link, AdminFlow.waiting_link)
-    dp.message.register(receive_receipt, UserFlow.waiting_receipt)
+
     dp.message.register(buy_menu, F.text == "🛒 خرید سرویس حجمی")
-    dp.message.register(generic_menu, F.text.in_({"💰 کیف پول","👤 حساب کاربری","📋 مدیریت اشتراک‌ها","💡 آموزش‌ها","👨‍💻 پشتیبانی"}))
+    dp.message.register(wallet_menu, F.text == "💰 کیف پول")
+    dp.message.register(account_menu, F.text == "👤 حساب کاربری")
+    dp.message.register(user_orders_menu, F.text == "📋 مدیریت اشتراک‌ها")
+    dp.message.register(referral_menu, F.text == "🎁 دعوت دوستان")
+    dp.message.register(guide_menu, F.text == "💡 آموزش‌ها")
+    dp.message.register(support_menu, F.text == "👨‍💻 پشتیبانی")
+
+    dp.callback_query.register(choose_package, F.data.startswith("pkg:"))
+    dp.callback_query.register(checkout_callback, F.data.startswith("checkout:"))
+    dp.callback_query.register(wallet_topup_start, F.data == "wallet:topup")
+
+    dp.message.register(apply_discount_msg, UserFlow.waiting_discount)
+    dp.message.register(wallet_topup_amount, UserFlow.waiting_topup_amount)
+    dp.message.register(wallet_topup_receipt, UserFlow.waiting_topup_receipt)
+    dp.message.register(receive_receipt, UserFlow.waiting_receipt)
+
+    dp.callback_query.register(
+        admin_callback,
+        F.data.startswith("adm:")
+        | F.data.startswith("pkg:")
+        | F.data.startswith("feat:")
+        | F.data.startswith("usr:")
+        | F.data.startswith("promo:")
+        | F.data.startswith("set:")
+        | F.data.startswith("link:")
+        | F.data.startswith("reject:")
+        | (F.data == "setcard"),
+    )
+
+    dp.message.register(
+        admin_text_handler,
+        AdminFlow.waiting_card,
+        AdminFlow.waiting_link,
+        AdminFlow.waiting_reject_reason,
+        AdminFlow.waiting_add_pkg,
+        AdminFlow.waiting_edit_pkg,
+        AdminFlow.waiting_discount_create,
+        AdminFlow.waiting_ref_percent,
+        AdminFlow.waiting_user_lookup,
+        AdminFlow.waiting_user_bal_delta,
+        AdminFlow.waiting_broadcast,
+        AdminFlow.waiting_support_text,
+        AdminFlow.waiting_guide_text,
+        AdminFlow.waiting_add_admin,
+    )
+
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
