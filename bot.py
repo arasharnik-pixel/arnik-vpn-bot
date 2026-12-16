@@ -22,16 +22,6 @@ TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ENV_ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
 
-DEFAULT_PACKAGES = [
-    (1, 3000),
-    (10, 30000),
-    (20, 60000),
-    (30, 90000),
-    (50, 150000),
-    (75, 225000),
-    (100, 300000),
-]
-
 DEFAULT_FEATURES = {
     "feat_buy": "1",
     "feat_wallet": "1",
@@ -48,21 +38,43 @@ FEATURE_LABELS = {
     "feat_card_pay": "پرداخت کارت‌به‌کارت",
 }
 
+DEFAULT_BUTTONS = {
+    "btn_buy": "🛒 خرید سرویس حجمی",
+    "btn_wallet": "💰 کیف پول",
+    "btn_account": "👤 حساب کاربری",
+    "btn_orders": "📋 مدیریت اشتراک‌ها",
+    "btn_referral": "🎁 دعوت دوستان",
+    "btn_guide": "💡 آموزش‌ها",
+    "btn_support": "👨‍💻 پشتیبانی",
+}
+
+BUTTON_LABELS = {
+    "btn_buy": "کلید: خرید سرویس حجمی",
+    "btn_wallet": "کلید: کیف پول",
+    "btn_account": "کلید: حساب کاربری",
+    "btn_orders": "کلید: مدیریت اشتراک‌ها",
+    "btn_referral": "کلید: دعوت دوستان",
+    "btn_guide": "کلید: آموزش‌ها",
+    "btn_support": "کلید: پشتیبانی",
+}
+
 DEFAULT_TEXTS = {
     "txt_start": "به ربات <b>Arnik Vpn</b> خوش آمدید.\n\nاز منوی زیر گزینه موردنظرتان را انتخاب کنید.",
-    "txt_buy_header": "📦 <b>تعرفه سرویس حجمی</b>\nاعتبار زمانی: نامحدود",
+    "txt_duration_prompt": "⏳ مدت‌زمان اشتراک موردنظر خود را انتخاب کنید:",
+    "txt_buy_header": "📦 <b>تعرفه سرویس حجمی</b>\nسرویس موردنظر را انتخاب کنید:",
     "txt_invoice_header": "🧾 <b>پیش‌فاکتور سفارش</b>",
     "txt_wallet_header": "💰 <b>کیف پول شما</b>",
     "txt_account_header": "👤 <b>حساب کاربری</b>",
     "txt_orders_header": "📋 <b>سفارش‌ها و اشتراک‌های اخیر شما</b>",
     "txt_referral_header": "🎁 <b>زیرمجموعه‌گیری و دعوت دوستان</b>",
     "guide_text": "آموزش اتصال به‌زودی در این بخش قرار می‌گیرد.",
-    "support_text": "برای پشتیبانی با مدیر ربات در ارتباط باشید.",
+    "support_text": "پشتیبانی و فروش: @ArnikJet\nکانال رسمی: @ArnikVpn",
 }
 
 TEXT_LABELS = {
     "txt_start": "متن خوش‌آمدگویی (/start)",
-    "txt_buy_header": "عنوان و متن بالای لیست خرید سرویس",
+    "txt_duration_prompt": "متن انتخاب مدت‌زمان (یک ماهه / سه ماهه)",
+    "txt_buy_header": "متن بالای لیست سرویس‌ها",
     "txt_invoice_header": "عنوان پیش‌فاکتور سفارش",
     "txt_wallet_header": "عنوان بخش کیف پول",
     "txt_account_header": "عنوان بخش حساب کاربری",
@@ -89,6 +101,7 @@ def db():
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         volume INTEGER NOT NULL,
                         price INTEGER NOT NULL,
+                        duration_months INTEGER NOT NULL DEFAULT 1,
                         is_active INTEGER NOT NULL DEFAULT 1
                     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS users (
@@ -107,6 +120,7 @@ def db():
                         first_name TEXT,
                         package_id INTEGER,
                         volume INTEGER NOT NULL,
+                        duration_months INTEGER NOT NULL DEFAULT 1,
                         amount INTEGER NOT NULL,
                         discount_code TEXT,
                         discount_amount INTEGER NOT NULL DEFAULT 0,
@@ -136,9 +150,14 @@ def db():
                         added_at TEXT NOT NULL
                     )""")
 
+    pkg_cols = {r[1] for r in conn.execute("PRAGMA table_info(packages)").fetchall()}
+    if "duration_months" not in pkg_cols:
+        conn.execute("ALTER TABLE packages ADD COLUMN duration_months INTEGER NOT NULL DEFAULT 1")
+
     order_cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     for col, ddl in [
         ("package_id", "INTEGER"),
+        ("duration_months", "INTEGER NOT NULL DEFAULT 1"),
         ("discount_code", "TEXT"),
         ("discount_amount", "INTEGER NOT NULL DEFAULT 0"),
         ("pay_method", "TEXT NOT NULL DEFAULT 'card'"),
@@ -156,14 +175,10 @@ def db():
         if col not in user_cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
 
-    pkg_count = conn.execute("SELECT COUNT(*) FROM packages").fetchone()[0]
-    if pkg_count == 0:
-        conn.executemany(
-            "INSERT INTO packages(volume, price, is_active) VALUES(?, ?, 1)",
-            DEFAULT_PACKAGES,
-        )
-
     for k, v in DEFAULT_FEATURES.items():
+        conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
+
+    for k, v in DEFAULT_BUTTONS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
 
     for k, v in DEFAULT_TEXTS.items():
@@ -187,6 +202,22 @@ def set_setting(key, value):
             (key, str(value)),
         )
         c.commit()
+
+
+def get_btn(key):
+    return get_setting(key, DEFAULT_BUTTONS[key])
+
+
+def build_main_kb():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=get_btn("btn_buy")), KeyboardButton(text=get_btn("btn_wallet"))],
+            [KeyboardButton(text=get_btn("btn_account")), KeyboardButton(text=get_btn("btn_orders"))],
+            [KeyboardButton(text=get_btn("btn_referral")), KeyboardButton(text=get_btn("btn_guide"))],
+            [KeyboardButton(text=get_btn("btn_support"))],
+        ],
+        resize_keyboard=True,
+    )
 
 
 def feature_enabled(key):
@@ -276,16 +307,6 @@ class AdminFlow(StatesGroup):
     waiting_add_admin = State()
 
 
-main_kb = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text="🛒 خرید سرویس حجمی"), KeyboardButton(text="💰 کیف پول")],
-        [KeyboardButton(text="👤 حساب کاربری"), KeyboardButton(text="📋 مدیریت اشتراک‌ها")],
-        [KeyboardButton(text="🎁 دعوت دوستان"), KeyboardButton(text="💡 آموزش‌ها")],
-        [KeyboardButton(text="👨‍💻 پشتیبانی")],
-    ],
-    resize_keyboard=True,
-)
-
 admin_main_kb = InlineKeyboardMarkup(
     inline_keyboard=[
         [InlineKeyboardButton(text="🛍 مدیریت سرویس‌ها و تعرفه‌ها", callback_data="adm:pkgs")],
@@ -354,12 +375,15 @@ async def start(message: Message, state: FSMContext):
         await message.answer("حساب شما در ربات مسدود شده است.")
         return
 
-    await message.answer(get_setting("txt_start", DEFAULT_TEXTS["txt_start"]), reply_markup=main_kb)
+    await message.answer(
+        get_setting("txt_start", DEFAULT_TEXTS["txt_start"]),
+        reply_markup=build_main_kb(),
+    )
 
 
 async def cancel_cmd(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("عملیات جاری لغو شد.", reply_markup=main_kb)
+    await message.answer("عملیات جاری لغو شد.", reply_markup=build_main_kb())
 
 
 async def buy_menu(message: Message, state: FSMContext):
@@ -371,21 +395,40 @@ async def buy_menu(message: Message, state: FSMContext):
         await message.answer("امکان خرید سرویس در حال حاضر غیرفعال است.")
         return
 
+    prompt = get_setting("txt_duration_prompt", DEFAULT_TEXTS["txt_duration_prompt"])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗓 یک ماهه", callback_data="dur:1"),
+                InlineKeyboardButton(text="🗓 سه ماهه", callback_data="dur:3"),
+            ]
+        ]
+    )
+    await message.answer(prompt, reply_markup=kb)
+
+
+async def choose_duration(call: CallbackQuery, state: FSMContext):
+    if is_blocked(call.from_user.id):
+        await call.answer("حساب مسدود است.", show_alert=True)
+        return
+    if not feature_enabled("feat_buy"):
+        await call.answer("خرید سرویس غیرفعال است.", show_alert=True)
+        return
+
+    months = int(call.data.split(":")[1])
     with db() as c:
         pkgs = c.execute(
-            "SELECT id, volume, price FROM packages WHERE is_active=1 ORDER BY volume ASC"
+            "SELECT id, volume, price FROM packages WHERE is_active=1 AND duration_months=? ORDER BY volume ASC",
+            (months,),
         ).fetchall()
 
     if not pkgs:
-        await message.answer("در حال حاضر سرویس فعالی برای خرید ثبت نشده است.")
+        await call.answer("برای این مدت‌زمان سرویسی ثبت نشده است.", show_alert=True)
         return
 
     rows = []
     row = []
-    header = get_setting("txt_buy_header", DEFAULT_TEXTS["txt_buy_header"])
-    lines = [header, ""]
     for pid, vol, price in pkgs:
-        lines.append(f"• {vol} گیگابایت: {price:,} تومان")
         row.append(
             InlineKeyboardButton(
                 text=f"{vol} گیگ | {price:,} تومان",
@@ -397,8 +440,29 @@ async def buy_menu(message: Message, state: FSMContext):
             row = []
     if row:
         rows.append(row)
+    rows.append([InlineKeyboardButton(text="↩️ تغییر مدت‌زمان", callback_data="dur:back")])
 
-    await message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    header = get_setting("txt_buy_header", DEFAULT_TEXTS["txt_buy_header"])
+    dur_label = "یک ماهه" if months == 1 else "سه ماهه"
+    await call.message.edit_text(
+        f"{header}\nمدت‌زمان انتخابی: <b>{dur_label}</b>",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+    await call.answer()
+
+
+async def duration_back(call: CallbackQuery):
+    prompt = get_setting("txt_duration_prompt", DEFAULT_TEXTS["txt_duration_prompt"])
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🗓 یک ماهه", callback_data="dur:1"),
+                InlineKeyboardButton(text="🗓 سه ماهه", callback_data="dur:3"),
+            ]
+        ]
+    )
+    await call.message.edit_text(prompt, reply_markup=kb)
+    await call.answer()
 
 
 async def choose_package(call: CallbackQuery, state: FSMContext):
@@ -417,10 +481,10 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
     pid = int(raw_id)
     with db() as c:
         pkg = c.execute(
-            "SELECT id, volume, price, is_active FROM packages WHERE id=?",
+            "SELECT id, volume, price, duration_months, is_active FROM packages WHERE id=?",
             (pid,),
         ).fetchone()
-    if not pkg or pkg[3] != 1:
+    if not pkg or pkg[4] != 1:
         await call.answer("این سرویس دیگر موجود نیست.", show_alert=True)
         return
 
@@ -428,6 +492,7 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
         pkg_id=pkg[0],
         volume=pkg[1],
         orig_amount=pkg[2],
+        duration_months=pkg[3],
         final_amount=pkg[2],
         discount_code=None,
         discount_amount=0,
@@ -439,6 +504,8 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
 async def show_checkout_summary(msg: Message, state: FSMContext):
     data = await state.get_data()
     vol = data["volume"]
+    dur = data.get("duration_months", 1)
+    dur_label = "یک ماهه" if dur == 1 else "سه ماهه"
     orig = data["orig_amount"]
     disc_amt = data.get("discount_amount", 0)
     final = max(0, orig - disc_amt)
@@ -449,6 +516,7 @@ async def show_checkout_summary(msg: Message, state: FSMContext):
     lines = [
         inv_header,
         f"حجم: {vol} گیگابایت",
+        f"مدت‌زمان: {dur_label}",
         f"مبلغ اصلی: {orig:,} تومان",
     ]
     if d_code:
@@ -505,15 +573,16 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
         with db() as c:
             cur = c.execute(
-                """INSERT INTO orders(user_id, username, first_name, package_id, volume, amount,
+                """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount,
                                    discount_code, discount_amount, pay_method, status, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,'pending',?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?)""",
                 (
                     user.id,
                     user.username or "",
                     user.first_name or "",
                     data["pkg_id"],
                     data["volume"],
+                    data.get("duration_months", 1),
                     final,
                     data.get("discount_code"),
                     data.get("discount_amount", 0),
@@ -528,9 +597,9 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await state.clear()
         await call.message.answer(
             f"✅ مبلغ {final:,} تومان از کیف پول شما کسر و سفارش <b>#{order_id}</b> ثبت شد. لینک اتصال پس از تایید مدیر ارسال می‌شود.",
-            reply_markup=main_kb,
+            reply_markup=build_main_kb(),
         )
-        await notify_admins_order(bot, user, order_id, data["volume"], final, "کیف پول", None)
+        await notify_admins_order(bot, user, order_id, data["volume"], data.get("duration_months", 1), final, "کیف پول", None)
         await call.answer()
         return
 
@@ -575,15 +644,16 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
 
     with db() as c:
         cur = c.execute(
-            """INSERT INTO orders(user_id, username, first_name, package_id, volume, amount,
+            """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount,
                                discount_code, discount_amount, pay_method, receipt_file_id, status, created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
             (
                 user.id,
                 user.username or "",
                 user.first_name or "",
                 data["pkg_id"],
                 data["volume"],
+                data.get("duration_months", 1),
                 final,
                 data.get("discount_code"),
                 data.get("discount_amount", 0),
@@ -598,17 +668,18 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     await message.answer(
         f"✅ رسید سفارش <b>#{order_id}</b> ثبت شد. پس از بررسی پرداخت، لینک اتصال ارسال می‌شود.",
-        reply_markup=main_kb,
+        reply_markup=build_main_kb(),
     )
-    await notify_admins_order(bot, user, order_id, data["volume"], final, "کارت‌به‌کارت", file_id)
+    await notify_admins_order(bot, user, order_id, data["volume"], data.get("duration_months", 1), final, "کارت‌به‌کارت", file_id)
 
 
-async def notify_admins_order(bot: Bot, user, order_id, volume, amount, pay_label, photo_id):
+async def notify_admins_order(bot: Bot, user, order_id, volume, duration_months, amount, pay_label, photo_id):
+    dur_label = "یک ماهه" if duration_months == 1 else "سه ماهه"
     caption = (
         f"🛒 <b>سفارش جدید #{order_id}</b>\n"
         f"کاربر: {user.full_name} (<code>{user.id}</code>)\n"
         f"نام کاربری: @{user.username or 'ندارد'}\n"
-        f"حجم: {volume} گیگابایت\n"
+        f"حجم: {volume} گیگابایت ({dur_label})\n"
         f"مبلغ: {amount:,} تومان\n"
         f"روش پرداخت: {pay_label}\n"
         f"وضعیت: {STATUS_LABELS['pending']}"
@@ -694,7 +765,7 @@ async def wallet_topup_receipt(message: Message, state: FSMContext, bot: Bot):
     amount = data["topup_amount"]
     user = message.from_user
     await state.clear()
-    await message.answer("✅ درخواست شارژ و رسید شما برای مدیر ارسال شد.", reply_markup=main_kb)
+    await message.answer("✅ درخواست شارژ و رسید شما برای مدیر ارسال شد.", reply_markup=build_main_kb())
 
     for aid in get_all_admin_ids():
         try:
@@ -719,7 +790,7 @@ async def user_orders_menu(message: Message, state: FSMContext):
     ensure_user(message.from_user)
     with db() as c:
         rows = c.execute(
-            """SELECT id, volume, amount, status, connection_link, reject_reason
+            """SELECT id, volume, duration_months, amount, status, connection_link, reject_reason
                FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10""",
             (message.from_user.id,),
         ).fetchall()
@@ -730,8 +801,9 @@ async def user_orders_menu(message: Message, state: FSMContext):
 
     header = get_setting("txt_orders_header", DEFAULT_TEXTS["txt_orders_header"])
     blocks = [f"{header}\n"]
-    for oid, vol, amt, status, link, reason in rows:
-        line = f"• سفارش <b>#{oid}</b> — {vol} گیگ | {amt:,} تومان\n  وضعیت: {STATUS_LABELS.get(status, status)}"
+    for oid, vol, dur, amt, status, link, reason in rows:
+        dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
+        line = f"• سفارش <b>#{oid}</b> — {vol} گیگ ({dur_label}) | {amt:,} تومان\n  وضعیت: {STATUS_LABELS.get(status, status)}"
         if status == "delivered" and link:
             line += f"\n  🔗 لینک اتصال: <code>{link}</code>"
         elif status == "rejected" and reason:
@@ -797,18 +869,39 @@ async def support_menu(message: Message, state: FSMContext):
     await message.answer(get_setting("support_text", DEFAULT_TEXTS["support_text"]))
 
 
+async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot):
+    txt = (message.text or "").strip()
+    if txt == get_btn("btn_buy"):
+        await buy_menu(message, state)
+    elif txt == get_btn("btn_wallet"):
+        await wallet_menu(message, state)
+    elif txt == get_btn("btn_account"):
+        await account_menu(message, state)
+    elif txt == get_btn("btn_orders"):
+        await user_orders_menu(message, state)
+    elif txt == get_btn("btn_referral"):
+        await referral_menu(message, state, bot)
+    elif txt == get_btn("btn_guide"):
+        await guide_menu(message, state)
+    elif txt == get_btn("btn_support"):
+        await support_menu(message, state)
+
+
 # ------------------ پنل مدیریت ------------------ #
 
 async def render_admin_packages(message: Message, edit: bool = True):
     with db() as c:
-        pkgs = c.execute("SELECT id, volume, price, is_active FROM packages ORDER BY volume ASC").fetchall()
+        pkgs = c.execute(
+            "SELECT id, volume, price, duration_months, is_active FROM packages ORDER BY duration_months ASC, volume ASC"
+        ).fetchall()
     lines = ["🛍 <b>مدیریت سرویس‌ها و تعرفه‌ها</b>\n"]
     kb_rows = []
     if not pkgs:
-        lines.append("هیچ سرویسی ثبت نشده است.")
-    for pid, vol, price, active in pkgs:
+        lines.append("هنوز سرویسی ثبت نشده است. با دکمه زیر سرویس اضافه کنید.")
+    for pid, vol, price, dur, active in pkgs:
         st = "فعال" if active else "غیرفعال"
-        lines.append(f"• #{pid} — {vol} گیگ | {price:,} تومان ({st})")
+        dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
+        lines.append(f"• #{pid} — {vol} گیگ ({dur_label}) | {price:,} تومان ({st})")
         kb_rows.append([
             InlineKeyboardButton(text=f"✏️ ویرایش #{pid}", callback_data=f"apkg:edit:{pid}"),
             InlineKeyboardButton(text=f"🗑 حذف #{pid}", callback_data=f"apkg:del:{pid}"),
@@ -851,7 +944,12 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
     if data == "apkg:add":
         await state.set_state(AdminFlow.waiting_add_pkg)
-        await call.message.answer("حجم و قیمت را با فاصله وارد کنید (مثال: <code>200 550000</code>) یا /cancel بزنید:")
+        await call.message.answer(
+            "حجم، قیمت و مدت (<code>1</code> برای یک ماهه یا <code>3</code> برای سه ماهه) را با فاصله وارد کنید:\n"
+            "مثال یک ماهه: <code>30 140000 1</code>\n"
+            "مثال سه ماهه: <code>100 390000 3</code>\n"
+            "یا /cancel بزنید:"
+        )
         await call.answer()
         return
 
@@ -860,7 +958,8 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await state.update_data(edit_pkg_id=pid)
         await state.set_state(AdminFlow.waiting_edit_pkg)
         await call.message.answer(
-            f"حجم جدید و قیمت جدید سرویس #{pid} را با فاصله وارد کنید (مثال: <code>50 140000</code>) یا /cancel بزنید:"
+            f"حجم جدید، قیمت جدید و مدت (<code>1</code> یا <code>3</code>) سرویس #{pid} را با فاصله وارد کنید:\n"
+            f"مثال: <code>50 230000 1</code> یا /cancel بزنید:"
         )
         await call.answer()
         return
@@ -923,15 +1022,16 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
     if data == "adm:orders":
         with db() as c:
             rows = c.execute(
-                "SELECT id, user_id, volume, amount, pay_method, status FROM orders ORDER BY id DESC LIMIT 10"
+                "SELECT id, user_id, volume, duration_months, amount, pay_method, status FROM orders ORDER BY id DESC LIMIT 10"
             ).fetchall()
         if not rows:
             await call.message.answer("سفارشی ثبت نشده است.", reply_markup=back_to_admin_kb())
         else:
-            for oid, uid, vol, amt, pm, status in rows:
+            for oid, uid, vol, dur, amt, pm, status in rows:
+                dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
                 await call.message.answer(
                     f"📦 سفارش <b>#{oid}</b> | کاربر: <code>{uid}</code>\n"
-                    f"حجم: {vol} گیگ | مبلغ: {amt:,} تومان | روش: {pm}\n"
+                    f"حجم: {vol} گیگ ({dur_label}) | مبلغ: {amt:,} تومان | روش: {pm}\n"
                     f"وضعیت: {STATUS_LABELS.get(status, status)}",
                     reply_markup=admin_order_kb(oid, status),
                 )
@@ -1085,7 +1185,8 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
     if data == "adm:settings":
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
-                [InlineKeyboardButton(text="📝 ویرایش متن‌ها و عنوان‌های ربات", callback_data="set:texts")],
+                [InlineKeyboardButton(text="📝 ویرایش متن‌ها و عنوان‌ها", callback_data="set:texts")],
+                [InlineKeyboardButton(text="🎛 ویرایش متن کلیدهای منو", callback_data="set:btns")],
                 [InlineKeyboardButton(text="💾 دریافت بکاپ دیتابیس", callback_data="set:backup")],
                 [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
             ]
@@ -1104,18 +1205,30 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
+    if data == "set:btns":
+        rows = [[InlineKeyboardButton(text=label, callback_data=f"edittxt:{key}")] for key, label in BUTTON_LABELS.items()]
+        rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:settings")])
+        await call.message.edit_text(
+            "🎛 <b>ویرایش متن کلیدهای منو</b>\nعنوان کدام کلید را می‌خواهید تغییر دهید؟",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        await call.answer()
+        return
+
     if data.startswith("edittxt:"):
         key = data.split(":")[1]
-        if key not in TEXT_LABELS:
+        label = TEXT_LABELS.get(key) or BUTTON_LABELS.get(key)
+        if not label:
             await call.answer()
             return
-        cur_text = get_setting(key, DEFAULT_TEXTS.get(key, ""))
+        default_val = DEFAULT_TEXTS.get(key) or DEFAULT_BUTTONS.get(key, "")
+        cur_text = get_setting(key, default_val)
         await state.update_data(edit_text_key=key)
         await state.set_state(AdminFlow.waiting_custom_text)
         await call.message.answer(
-            f"✏️ در حال ویرایش: <b>{TEXT_LABELS[key]}</b>\n\n"
-            f"متن فعلی:\n<code>{cur_text}</code>\n\n"
-            "متن جدید را ارسال کنید (می‌توانید از تگ‌های <code>&lt;b&gt;</code> برای ضخیم کردن استفاده کنید) یا /cancel بزنید:"
+            f"✏️ در حال ویرایش: <b>{label}</b>\n\n"
+            f"مقدار فعلی:\n<code>{cur_text}</code>\n\n"
+            "مقدار جدید را ارسال کنید یا /cancel بزنید:"
         )
         await call.answer()
         return
@@ -1243,11 +1356,15 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
 
     if cur_state == AdminFlow.waiting_add_pkg.state:
         parts = txt.split()
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            await message.answer("فرمت صحیح: <code>حجم قیمت</code> (مثال: <code>100 300000</code>)")
+        if len(parts) not in {2, 3} or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3)</code> (مثال: <code>30 140000 1</code>)")
             return
+        dur = int(parts[2]) if len(parts) == 3 and parts[2] in {"1", "3"} else 1
         with db() as c:
-            c.execute("INSERT INTO packages(volume, price, is_active) VALUES(?, ?, 1)", (int(parts[0]), int(parts[1])))
+            c.execute(
+                "INSERT INTO packages(volume, price, duration_months, is_active) VALUES(?, ?, ?, 1)",
+                (int(parts[0]), int(parts[1]), dur),
+            )
             c.commit()
         await state.clear()
         await message.answer("✅ سرویس جدید اضافه شد.", reply_markup=back_to_admin_kb())
@@ -1255,12 +1372,16 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
 
     if cur_state == AdminFlow.waiting_edit_pkg.state:
         parts = txt.split()
-        if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
-            await message.answer("فرمت صحیح: <code>حجم قیمت</code>")
+        if len(parts) not in {2, 3} or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3)</code>")
             return
+        dur = int(parts[2]) if len(parts) == 3 and parts[2] in {"1", "3"} else 1
         pid = (await state.get_data())["edit_pkg_id"]
         with db() as c:
-            c.execute("UPDATE packages SET volume=?, price=? WHERE id=?", (int(parts[0]), int(parts[1]), pid))
+            c.execute(
+                "UPDATE packages SET volume=?, price=?, duration_months=? WHERE id=?",
+                (int(parts[0]), int(parts[1]), dur, pid),
+            )
             c.commit()
         await state.clear()
         await message.answer(f"✅ سرویس #{pid} ویرایش شد.", reply_markup=back_to_admin_kb())
@@ -1331,7 +1452,8 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         if key:
             set_setting(key, txt)
         await state.clear()
-        await message.answer("✅ متن جدید با موفقیت ذخیره شد.", reply_markup=back_to_admin_kb())
+        kb = build_main_kb() if key in DEFAULT_BUTTONS else back_to_admin_kb()
+        await message.answer("✅ متن جدید با موفقیت ذخیره شد.", reply_markup=kb)
         return
 
     if cur_state == AdminFlow.waiting_add_admin.state:
@@ -1360,14 +1482,6 @@ async def main():
     dp.message.register(cancel_cmd, Command("cancel"))
     dp.message.register(admin_panel, Command("admin"))
 
-    dp.message.register(buy_menu, F.text == "🛒 خرید سرویس حجمی")
-    dp.message.register(wallet_menu, F.text == "💰 کیف پول")
-    dp.message.register(account_menu, F.text == "👤 حساب کاربری")
-    dp.message.register(user_orders_menu, F.text == "📋 مدیریت اشتراک‌ها")
-    dp.message.register(referral_menu, F.text == "🎁 دعوت دوستان")
-    dp.message.register(guide_menu, F.text == "💡 آموزش‌ها")
-    dp.message.register(support_menu, F.text == "👨‍💻 پشتیبانی")
-
     dp.callback_query.register(
         admin_callback,
         F.data.startswith("adm:")
@@ -1382,6 +1496,8 @@ async def main():
         | (F.data == "setcard"),
     )
 
+    dp.callback_query.register(duration_back, F.data == "dur:back")
+    dp.callback_query.register(choose_duration, F.data.startswith("dur:"))
     dp.callback_query.register(choose_package, F.data.startswith("pkg:"))
     dp.callback_query.register(checkout_callback, F.data.startswith("checkout:"))
     dp.callback_query.register(wallet_topup_start, F.data == "wallet:topup")
@@ -1408,6 +1524,8 @@ async def main():
             AdminFlow.waiting_add_admin,
         ),
     )
+
+    dp.message.register(dynamic_main_menu_router, F.text)
 
     await dp.start_polling(bot)
 
