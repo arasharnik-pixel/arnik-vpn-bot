@@ -3,7 +3,7 @@ import os
 import sqlite3
 from datetime import datetime, timezone
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -1171,7 +1171,6 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
                 )
                 c.commit()
 
-            # پورسانت زیرمجموعه در اولین تحویل موفق
             if ord_row and ord_row[2] != "delivered" and feature_enabled("feat_referral"):
                 pct = int(get_setting("referral_percent", "10") or "10")
                 bonus = int(ord_row[1] * pct / 100)
@@ -1358,19 +1357,21 @@ async def main():
 
     dp.message.register(
         admin_text_handler,
-        AdminFlow.waiting_card,
-        AdminFlow.waiting_link,
-        AdminFlow.waiting_reject_reason,
-        AdminFlow.waiting_add_pkg,
-        AdminFlow.waiting_edit_pkg,
-        AdminFlow.waiting_discount_create,
-        AdminFlow.waiting_ref_percent,
-        AdminFlow.waiting_user_lookup,
-        AdminFlow.waiting_user_bal_delta,
-        AdminFlow.waiting_broadcast,
-        AdminFlow.waiting_support_text,
-        AdminFlow.waiting_guide_text,
-        AdminFlow.waiting_add_admin,
+        StateFilter(
+            AdminFlow.waiting_card,
+            AdminFlow.waiting_link,
+            AdminFlow.waiting_reject_reason,
+            AdminFlow.waiting_add_pkg,
+            AdminFlow.waiting_edit_pkg,
+            AdminFlow.waiting_discount_create,
+            AdminFlow.waiting_ref_percent,
+            AdminFlow.waiting_user_lookup,
+            AdminFlow.waiting_user_bal_delta,
+            AdminFlow.waiting_broadcast,
+            AdminFlow.waiting_support_text,
+            AdminFlow.waiting_guide_text,
+            AdminFlow.waiting_add_admin,
+        ),
     )
 
     await dp.start_polling(bot)
