@@ -1,1 +1,0 @@
-# arnik-vpn-bot
