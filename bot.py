@@ -1,7 +1,7 @@
 import asyncio
 import os
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.types import (
@@ -89,6 +89,7 @@ DEFAULT_TEXTS = {
     "txt_referral_header": "🎁 <b>زیرمجموعه‌گیری و دعوت دوستان</b>",
     "guide_text": "آموزش اتصال به‌زودی در این بخش قرار می‌گیرد.",
     "support_text": "پشتیبانی و فروش: @ArnikJet\nکانال رسمی: @ArnikVpn",
+    "shutdown_message": "⛔️ ربات در حال حاضر به صورت موقت خاموش است. لطفاً کمی بعد دوباره تلاش کنید.",
 }
 
 TEXT_LABELS = {
@@ -102,6 +103,7 @@ TEXT_LABELS = {
     "txt_referral_header": "عنوان بخش دعوت دوستان",
     "guide_text": "متن بخش آموزش‌ها",
     "support_text": "متن بخش پشتیبانی",
+    "shutdown_message": "پیغام خاموشی کامل ربات",
 }
 
 STATUS_LABELS = {
@@ -149,7 +151,8 @@ def db():
                         status TEXT NOT NULL DEFAULT 'pending',
                         connection_link TEXT,
                         reject_reason TEXT,
-                        created_at TEXT NOT NULL
+                        created_at TEXT NOT NULL,
+                        last_reminded_at TEXT
                     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS transactions (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -182,6 +185,7 @@ def db():
         ("discount_amount", "INTEGER NOT NULL DEFAULT 0"),
         ("pay_method", "TEXT NOT NULL DEFAULT 'card'"),
         ("reject_reason", "TEXT"),
+        ("last_reminded_at", "TEXT"),
     ]:
         if col not in order_cols:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
@@ -208,6 +212,8 @@ def db():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
 
     conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('referral_percent', '10')")
+    conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('bot_shutdown', '0')")
+    conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('stats_reset_at', '')")
     conn.commit()
     return conn
 
@@ -225,6 +231,10 @@ def set_setting(key, value):
             (key, str(value)),
         )
         c.commit()
+
+
+def is_bot_shutdown() -> bool:
+    return get_setting("bot_shutdown", "0") == "1"
 
 
 def get_btn(key):
@@ -337,6 +347,7 @@ class AdminFlow(StatesGroup):
     waiting_add_pkg = State()
     waiting_edit_pkg = State()
     waiting_discount_create = State()
+    waiting_discount_edit = State()
     waiting_ref_percent = State()
     waiting_user_lookup = State()
     waiting_user_bal_delta = State()
@@ -351,12 +362,13 @@ admin_main_kb = InlineKeyboardMarkup(
         [InlineKeyboardButton(text="⚙️ روشن و خاموش کردن امکانات", callback_data="adm:features")],
         [InlineKeyboardButton(text="💳 مدیریت پرداخت‌ها و شماره کارت", callback_data="adm:payments")],
         [InlineKeyboardButton(text="📦 مدیریت سفارش‌ها و تحویل لینک", callback_data="adm:orders")],
-        [InlineKeyboardButton(text="👥 مدیریت کاربران", callback_data="adm:users")],
+        [InlineKeyboardButton(text="👥 مدیریت کاربران", callback_data="adm:users"), InlineKeyboardButton(text="📋 لیست اعضای ربات", callback_data="adm:members:0")],
         [InlineKeyboardButton(text="💰 کیف پول و تراکنش‌ها", callback_data="adm:wallet")],
         [InlineKeyboardButton(text="🎁 کد تخفیف و زیرمجموعه‌گیری", callback_data="adm:promo")],
-        [InlineKeyboardButton(text="📊 گزارش فروش و آمار", callback_data="adm:stats")],
+        [InlineKeyboardButton(text="📊 گزارش فروش و آمار", callback_data="adm:stats:day")],
         [InlineKeyboardButton(text="📢 پیام همگانی", callback_data="adm:broadcast")],
         [InlineKeyboardButton(text="🛠 تنظیمات عمومی و پشتیبان‌گیری", callback_data="adm:settings")],
+        [InlineKeyboardButton(text="🔌 خاموش/روشن کردن کل ربات", callback_data="adm:shutdown")],
         [InlineKeyboardButton(text="🔐 مدیریت مدیران و سطح دسترسی", callback_data="adm:admins")],
     ]
 )
@@ -401,6 +413,152 @@ def calc_discount(code_raw, amount):
     return d_code, disc, f"کد تخفیف {d_code} اعمال شد ({disc:,} تومان تخفیف)."
 
 
+def build_stats_report(period: str = "day") -> tuple[str, dict]:
+    now = datetime.now(timezone.utc)
+    period_map = {
+        "day": ("روزانه (۲۴ ساعت اخیر)", now - timedelta(days=1)),
+        "week": ("هفتگی (۷ روز اخیر)", now - timedelta(days=7)),
+        "month": ("ماهانه (۳۰ روز اخیر)", now - timedelta(days=30)),
+    }
+    period_label, period_start = period_map.get(period, period_map["day"])
+
+    reset_raw = get_setting("stats_reset_at", "").strip()
+    effective_start = period_start
+    if reset_raw:
+        try:
+            reset_dt = datetime.fromisoformat(reset_raw)
+            if reset_dt.tzinfo is None:
+                reset_dt = reset_dt.replace(tzinfo=timezone.utc)
+            if reset_dt > effective_start:
+                effective_start = reset_dt
+        except ValueError:
+            pass
+
+    start_iso = effective_start.isoformat()
+    with db() as c:
+        new_users = c.execute(
+            "SELECT COUNT(*) FROM users WHERE created_at >= ?",
+            (start_iso,),
+        ).fetchone()[0]
+        total_users = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        ord_cnt = c.execute(
+            "SELECT COUNT(*) FROM orders WHERE created_at >= ?",
+            (start_iso,),
+        ).fetchone()[0]
+        del_cnt = c.execute(
+            "SELECT COUNT(*) FROM orders WHERE status='delivered' AND created_at >= ?",
+            (start_iso,),
+        ).fetchone()[0]
+        rev = c.execute(
+            "SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status='delivered' AND created_at >= ?",
+            (start_iso,),
+        ).fetchone()[0]
+        tot_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
+
+    info = {
+        "period": period,
+        "period_label": period_label,
+        "since": effective_start.strftime("%Y-%m-%d %H:%M UTC"),
+        "new_users": new_users,
+        "total_users": total_users,
+        "ord_cnt": ord_cnt,
+        "del_cnt": del_cnt,
+        "rev": rev,
+        "tot_bal": tot_bal,
+    }
+
+    text = (
+        f"📊 <b>گزارش فروش و آمار — {period_label}</b>\n"
+        f"🕒 مبدا محاسبه: <code>{info['since']}</code>\n\n"
+        f"• کاربران جدید در بازه: <b>{new_users:,}</b> (کل: {total_users:,})\n"
+        f"• سفارش‌های ثبت‌شده در بازه: <b>{ord_cnt:,}</b>\n"
+        f"• سفارش‌های تحویل‌شده: <b>{del_cnt:,}</b>\n"
+        f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>\n"
+        f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>"
+    )
+    return text, info
+
+
+def build_stats_kb(period: str):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=("• روزانه •" if period == "day" else "روزانه"), callback_data="adm:stats:day"),
+                InlineKeyboardButton(text=("• هفتگی •" if period == "week" else "هفتگی"), callback_data="adm:stats:week"),
+                InlineKeyboardButton(text=("• ماهانه •" if period == "month" else "ماهانه"), callback_data="adm:stats:month"),
+            ],
+            [
+                InlineKeyboardButton(text="💾 ذخیره گزارش", callback_data=f"stats:save:{period}"),
+                InlineKeyboardButton(text="🔄 صفر کردن آمار", callback_data="stats:reset_ask"),
+            ],
+            [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+        ]
+    )
+
+
+async def order_alarm_watcher(bot: Bot):
+    while True:
+        try:
+            await asyncio.sleep(60)
+            if is_bot_shutdown():
+                continue
+            now = datetime.now(timezone.utc)
+            with db() as c:
+                pending_orders = c.execute(
+                    "SELECT id, user_id, username, first_name, volume, duration_months, amount, created_at, last_reminded_at "
+                    "FROM orders WHERE status='pending'"
+                ).fetchall()
+
+            for oid, uid, uname, fname, vol, dur, amt, created_str, reminded_str in pending_orders:
+                try:
+                    created_dt = datetime.fromisoformat(created_str)
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=timezone.utc)
+                except ValueError:
+                    continue
+
+                if (now - created_dt) < timedelta(minutes=15):
+                    continue
+
+                should_remind = False
+                if not reminded_str:
+                    should_remind = True
+                else:
+                    try:
+                        rem_dt = datetime.fromisoformat(reminded_str)
+                        if rem_dt.tzinfo is None:
+                            rem_dt = rem_dt.replace(tzinfo=timezone.utc)
+                        if (now - rem_dt) >= timedelta(minutes=5):
+                            should_remind = True
+                    except ValueError:
+                        should_remind = True
+
+                if should_remind:
+                    elapsed_mins = int((now - created_dt).total_seconds() // 60)
+                    dur_label = "یک ماهه" if dur == 1 else "سه ماهه"
+                    alarm_text = (
+                        f"🚨 <b>آلارم سفارش پاسخ‌داده‌نشده #{oid}</b>\n"
+                        f"مدت انتظار: <b>{elapsed_mins} دقیقه</b> است و هنوز تعیین تکلیف نشده!\n"
+                        f"کاربر: {fname or '-'} (@{uname or 'ندارد'} | <code>{uid}</code>)\n"
+                        f"سرویس: {vol} گیگ ({dur_label}) — {amt:,} تومان"
+                    )
+                    for aid in get_all_admin_ids():
+                        try:
+                            await bot.send_message(aid, alarm_text, reply_markup=admin_order_kb(oid, "pending"))
+                        except Exception:
+                            pass
+                    with db() as c:
+                        c.execute(
+                            "UPDATE orders SET last_reminded_at=? WHERE id=?",
+                            (now.isoformat(), oid),
+                        )
+                        c.commit()
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            pass
+
+
 async def start(message: Message, state: FSMContext):
     await state.clear()
     ref_id = None
@@ -409,6 +567,10 @@ async def start(message: Message, state: FSMContext):
         ref_id = int(parts[1][4:])
 
     ensure_user(message.from_user, referrer_id=ref_id)
+    if is_bot_shutdown() and not is_admin(message.from_user.id):
+        await message.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]))
+        return
+
     if is_blocked(message.from_user.id):
         await message.answer("حساب شما در ربات مسدود شده است.")
         return
@@ -957,6 +1119,103 @@ async def render_admin_packages(message: Message, edit: bool = True):
         await message.answer(text, reply_markup=kb)
 
 
+async def render_promo_menu(message: Message, edit: bool = True):
+    ref_pct = get_setting("referral_percent", "10")
+    with db() as c:
+        codes = c.execute("SELECT code, discount_type, value, is_active FROM discounts ORDER BY code ASC").fetchall()
+    lines = [
+        "🎁 <b>کد تخفیف و زیرمجموعه‌گیری</b>",
+        f"پورسانت زیرمجموعه: <b>{ref_pct}%</b>",
+        "",
+        "کدهای تخفیف:",
+    ]
+    kb_rows = []
+    if not codes:
+        lines.append("• کدی ثبت نشده است.")
+    else:
+        for code, dtype, val, act in codes:
+            unit = "%" if dtype == "percent" else " تومان"
+            st = "فعال" if act else "غیرفعال"
+            lines.append(f"• <code>{code}</code>: {val}{unit} ({st})")
+            kb_rows.append([
+                InlineKeyboardButton(text=f"✏️ ویرایش {code}", callback_data=f"disc:edit:{code}"),
+                InlineKeyboardButton(text=f"🗑 حذف {code}", callback_data=f"disc:del:{code}"),
+            ])
+    kb_rows.append([InlineKeyboardButton(text="➕ افزودن کد تخفیف", callback_data="promo:add_disc")])
+    kb_rows.append([InlineKeyboardButton(text="⚙️ تنظیم درصد زیرمجموعه", callback_data="promo:set_ref")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")])
+    text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def render_members_page(message: Message, page: int = 0, edit: bool = True):
+    page = max(0, page)
+    per_page = 12
+    offset = page * per_page
+    with db() as c:
+        total = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        rows = c.execute(
+            "SELECT user_id, first_name, username, balance, is_blocked FROM users ORDER BY user_id DESC LIMIT ? OFFSET ?",
+            (per_page, offset),
+        ).fetchall()
+
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    lines = [
+        f"📋 <b>لیست اعضای ربات</b> (کل: <b>{total:,}</b> | صفحه {page + 1} از {total_pages})\n"
+    ]
+    if not rows:
+        lines.append("هیچ عضوی یافت نشد.")
+    else:
+        for uid, fname, uname, bal, blocked in rows:
+            st = "⛔️ مسدود" if blocked else "✅ آزاد"
+            u_str = f"@{uname}" if uname else "بدون یوزرنیم"
+            lines.append(f"• <code>{uid}</code> | {fname or '-'} ({u_str}) | {bal:,} ت | {st}")
+
+    nav_row = []
+    if page > 0:
+        nav_row.append(InlineKeyboardButton(text="⬅️ قبلی", callback_data=f"adm:members:{page - 1}"))
+    if (offset + per_page) < total:
+        nav_row.append(InlineKeyboardButton(text="بعدی ➡️", callback_data=f"adm:members:{page + 1}"))
+
+    kb_rows = []
+    if nav_row:
+        kb_rows.append(nav_row)
+    kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    text = "\n".join(lines)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def render_shutdown_menu(message: Message, edit: bool = True):
+    shutdown = is_bot_shutdown()
+    status_txt = "⛔️ خاموش (مسدود برای کاربران عادی)" if shutdown else "✅ روشن (فعال برای همه)"
+    msg_txt = get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"])
+    toggle_label = "✅ روشن کردن کل ربات" if shutdown else "⛔️ خاموش کردن کل ربات"
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=toggle_label, callback_data="shutdown:toggle")],
+            [InlineKeyboardButton(text="✏️ ویرایش پیغام خاموشی", callback_data="edittxt:shutdown_message")],
+            [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+        ]
+    )
+    text = (
+        f"🔌 <b>مدیریت خاموش/روشن کردن کامل ربات</b>\n\n"
+        f"وضعیت فعلی: <b>{status_txt}</b>\n\n"
+        f"پیغام خاموشی فعلی:\n<code>{msg_txt}</code>"
+    )
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
 async def admin_panel(message: Message, state: FSMContext):
     await state.clear()
     if not is_admin(message.from_user.id):
@@ -1039,6 +1298,18 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer("وضعیت تغییر کرد.")
         return
 
+    if data == "adm:shutdown":
+        await render_shutdown_menu(call.message, edit=True)
+        await call.answer()
+        return
+
+    if data == "shutdown:toggle":
+        new_val = "0" if is_bot_shutdown() else "1"
+        set_setting("bot_shutdown", new_val)
+        await render_shutdown_menu(call.message, edit=True)
+        await call.answer("ربات خاموش شد." if new_val == "1" else "ربات روشن شد.")
+        return
+
     if data == "adm:payments":
         card = get_setting("bank_details", "تنظیم نشده")
         kb = InlineKeyboardMarkup(
@@ -1112,6 +1383,12 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
+    if data.startswith("adm:members:"):
+        page = int(data.split(":")[2])
+        await render_members_page(call.message, page=page, edit=True)
+        await call.answer()
+        return
+
     if data.startswith("usr:block:"):
         uid = int(data.split(":")[2])
         with db() as c:
@@ -1156,30 +1433,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:promo":
-        ref_pct = get_setting("referral_percent", "10")
-        with db() as c:
-            codes = c.execute("SELECT code, discount_type, value, is_active FROM discounts").fetchall()
-        lines = [
-            "🎁 <b>کد تخفیف و زیرمجموعه‌گیری</b>",
-            f"پورسانت زیرمجموعه: <b>{ref_pct}%</b>",
-            "",
-            "کدهای تخفیف:",
-        ]
-        if not codes:
-            lines.append("• کدی ثبت نشده است.")
-        else:
-            for code, dtype, val, act in codes:
-                unit = "%" if dtype == "percent" else " تومان"
-                st = "فعال" if act else "غیرفعال"
-                lines.append(f"• <code>{code}</code>: {val}{unit} ({st})")
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="➕ افزودن کد تخفیف", callback_data="promo:add_disc")],
-                [InlineKeyboardButton(text="⚙️ تنظیم درصد زیرمجموعه", callback_data="promo:set_ref")],
-                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
-            ]
-        )
-        await call.message.edit_text("\n".join(lines), reply_markup=kb)
+        await render_promo_menu(call.message, edit=True)
         await call.answer()
         return
 
@@ -1192,29 +1446,101 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
+    if data.startswith("disc:edit:"):
+        code = data.split(":", 2)[2].upper()
+        await state.update_data(edit_discount_code=code)
+        await state.set_state(AdminFlow.waiting_discount_edit)
+        await call.message.answer(
+            f"نوع جدید (<code>percent</code> یا <code>fixed</code>) و مقدار جدید کد <code>{code}</code> را با فاصله وارد کنید:\n"
+            f"مثال: <code>percent 25</code> یا <code>fixed 15000</code>\nیا /cancel بزنید:"
+        )
+        await call.answer()
+        return
+
+    if data.startswith("disc:del:"):
+        code = data.split(":", 2)[2].upper()
+        with db() as c:
+            c.execute("DELETE FROM discounts WHERE UPPER(code)=?", (code,))
+            c.commit()
+        await render_promo_menu(call.message, edit=True)
+        await call.answer(f"کد {code} حذف شد.")
+        return
+
     if data == "promo:set_ref":
         await state.set_state(AdminFlow.waiting_ref_percent)
         await call.message.answer("درصد پورسانت زیرمجموعه را وارد کنید (مثال: <code>10</code>):")
         await call.answer()
         return
 
-    if data == "adm:stats":
-        with db() as c:
-            u_cnt = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-            o_cnt = c.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
-            del_cnt = c.execute("SELECT COUNT(*) FROM orders WHERE status='delivered'").fetchone()[0]
-            rev = c.execute("SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status='delivered'").fetchone()[0]
-            tot_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
-        text = (
-            "📊 <b>گزارش فروش و آمار</b>\n\n"
-            f"• تعداد کاربران: <b>{u_cnt:,}</b>\n"
-            f"• کل سفارش‌ها: <b>{o_cnt:,}</b>\n"
-            f"• سفارش‌های تحویل‌شده: <b>{del_cnt:,}</b>\n"
-            f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>\n"
-            f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>"
-        )
-        await call.message.edit_text(text, reply_markup=back_to_admin_kb())
+    if data.startswith("adm:stats:"):
+        period = data.split(":")[2]
+        text, _ = build_stats_report(period)
+        await call.message.edit_text(text, reply_markup=build_stats_kb(period))
         await call.answer()
+        return
+
+    if data.startswith("stats:save:"):
+        period = data.split(":")[2]
+        _, info = build_stats_report(period)
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        content = (
+            f"گزارش فروش و آمار ({info['period_label']})\n"
+            f"زمان ثبت گزارش: {now_str}\n"
+            f"مبدا محاسبه: {info['since']}\n"
+            f"کاربران جدید در بازه: {info['new_users']}\n"
+            f"کل کاربران: {info['total_users']}\n"
+            f"تعداد سفارش‌ها در بازه: {info['ord_cnt']}\n"
+            f"سفارش‌های تحویل‌شده: {info['del_cnt']}\n"
+            f"مجموع فروش تحویل‌شده: {info['rev']} تومان\n"
+            f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان\n"
+        )
+        fname = f"sales_report_{period}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.txt"
+        await call.message.answer_document(
+            BufferedInputFile(content.encode("utf-8"), filename=fname),
+            caption=f"💾 گزارش {info['period_label']} ذخیره و ارسال شد.",
+        )
+        await call.answer("گزارش ذخیره شد.")
+        return
+
+    if data == "stats:reset_ask":
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text="✅ بله، ذخیره و صفر کن", callback_data="stats:reset_confirm"),
+                    InlineKeyboardButton(text="❌ انصراف", callback_data="adm:stats:day"),
+                ]
+            ]
+        )
+        await call.message.edit_text(
+            "⚠️ با صفر کردن آمار، ابتدا یک فایل پشتیبان از آمار فعلی ارسال می‌شود و سپس شمارش گزارش‌ها از لحظه فعلی صفر خواهد شد. ادامه می‌دهید؟",
+            reply_markup=kb,
+        )
+        await call.answer()
+        return
+
+    if data == "stats:reset_confirm":
+        _, info = build_stats_report("month")
+        now = datetime.now(timezone.utc)
+        content = (
+            f"بکاپ آمار پیش از صفر شدن\n"
+            f"زمان صفر شدن: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
+            f"مبدا قبلی: {info['since']}\n"
+            f"کاربران جدید ثبت‌شده از مبدا: {info['new_users']}\n"
+            f"کل کاربران: {info['total_users']}\n"
+            f"کل سفارش‌ها از مبدا: {info['ord_cnt']}\n"
+            f"سفارش‌های تحویل‌شده: {info['del_cnt']}\n"
+            f"مجموع فروش تحویل‌شده: {info['rev']} تومان\n"
+            f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان\n"
+        )
+        fname = f"stats_backup_before_reset_{now.strftime('%Y%m%d_%H%M')}.txt"
+        await call.message.answer_document(
+            BufferedInputFile(content.encode("utf-8"), filename=fname),
+            caption="💾 بکاپ آمار پیش از صفر شدن",
+        )
+        set_setting("stats_reset_at", now.isoformat())
+        text, _ = build_stats_report("day")
+        await call.message.answer(f"🔄 آمار با موفقیت صفر شد.\n\n{text}", reply_markup=build_stats_kb("day"))
+        await call.answer("آمار صفر شد.")
         return
 
     if data == "adm:broadcast":
@@ -1268,7 +1594,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("edittxt:"):
-        key = data.split(":")[1]
+        key = data.split(":", 1)[1]
         label = TEXT_LABELS.get(key) or BUTTON_LABELS.get(key) or SUB_BUTTON_LABELS.get(key)
         if not label:
             await call.answer()
@@ -1370,7 +1696,7 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
                     (oid,),
                 ).fetchone()
                 c.execute(
-                    "UPDATE orders SET status='delivered', connection_link=?, reject_reason=NULL WHERE id=?",
+                    "UPDATE orders SET status='delivered', connection_link=?, reject_reason=NULL, last_reminded_at=NULL WHERE id=?",
                     (txt, oid),
                 )
                 c.commit()
@@ -1395,7 +1721,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         oid, cid = data["order_id"], data["customer_id"]
         reason = None if txt == "بدون توضیح" else txt
         with db() as c:
-            c.execute("UPDATE orders SET status='rejected', reject_reason=? WHERE id=?", (reason, oid))
+            c.execute(
+                "UPDATE orders SET status='rejected', reject_reason=?, last_reminded_at=NULL WHERE id=?",
+                (reason, oid),
+            )
             c.commit()
         msg_u = f"❌ سفارش <b>#{oid}</b> رد شد." + (f"\nدلیل: {reason}" if reason else "")
         try:
@@ -1456,6 +1785,22 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         await message.answer(f"✅ کد تخفیف <code>{code}</code> ذخیره شد.", reply_markup=back_to_admin_kb())
         return
 
+    if cur_state == AdminFlow.waiting_discount_edit.state:
+        parts = txt.split()
+        if len(parts) != 2 or parts[0] not in {"percent", "fixed"} or not parts[1].isdigit():
+            await message.answer("فرمت نامعتبر است. مثال: <code>percent 25</code> یا <code>fixed 15000</code>")
+            return
+        code = (await state.get_data())["edit_discount_code"].upper()
+        with db() as c:
+            c.execute(
+                "UPDATE discounts SET discount_type=?, value=?, is_active=1 WHERE UPPER(code)=?",
+                (parts[0], int(parts[1]), code),
+            )
+            c.commit()
+        await state.clear()
+        await message.answer(f"✅ کد تخفیف <code>{code}</code> ویرایش شد.", reply_markup=back_to_admin_kb())
+        return
+
     if cur_state == AdminFlow.waiting_ref_percent.state:
         if not txt.isdigit() or int(txt) < 0 or int(txt) > 100:
             await message.answer("عدد بین ۰ تا ۱۰۰ وارد کنید:")
@@ -1504,6 +1849,9 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         if key:
             set_setting(key, txt)
         await state.clear()
+        if key == "shutdown_message":
+            await render_shutdown_menu(message, edit=False)
+            return
         kb = build_main_kb() if key in DEFAULT_BUTTONS else back_to_admin_kb()
         await message.answer("✅ متن جدید با موفقیت ذخیره شد.", reply_markup=kb)
         return
@@ -1520,6 +1868,20 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
 
+async def shutdown_guard_message(message: Message, state: FSMContext):
+    if is_bot_shutdown() and not is_admin(message.from_user.id):
+        await message.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]))
+        return True
+    return False
+
+
+async def shutdown_guard_callback(call: CallbackQuery):
+    if is_bot_shutdown() and not is_admin(call.from_user.id):
+        await call.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]), show_alert=True)
+        return True
+    return False
+
+
 async def main():
     if not TOKEN:
         raise RuntimeError("BOT_TOKEN تنظیم نشده است.")
@@ -1529,6 +1891,20 @@ async def main():
 
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
+
+    @dp.message.outer_middleware()
+    async def msg_shutdown_mw(handler, event: Message, data: dict):
+        if event.from_user and is_bot_shutdown() and not is_admin(event.from_user.id):
+            await event.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]))
+            return None
+        return await handler(event, data)
+
+    @dp.callback_query.outer_middleware()
+    async def cb_shutdown_mw(handler, event: CallbackQuery, data: dict):
+        if event.from_user and is_bot_shutdown() and not is_admin(event.from_user.id):
+            await event.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]), show_alert=True)
+            return None
+        return await handler(event, data)
 
     dp.message.register(start, CommandStart())
     dp.message.register(cancel_cmd, Command("cancel"))
@@ -1541,6 +1917,9 @@ async def main():
         | F.data.startswith("feat:")
         | F.data.startswith("usr:")
         | F.data.startswith("promo:")
+        | F.data.startswith("disc:")
+        | F.data.startswith("stats:")
+        | F.data.startswith("shutdown:")
         | F.data.startswith("set:")
         | F.data.startswith("edittxt:")
         | F.data.startswith("link:")
@@ -1568,6 +1947,7 @@ async def main():
             AdminFlow.waiting_add_pkg,
             AdminFlow.waiting_edit_pkg,
             AdminFlow.waiting_discount_create,
+            AdminFlow.waiting_discount_edit,
             AdminFlow.waiting_ref_percent,
             AdminFlow.waiting_user_lookup,
             AdminFlow.waiting_user_bal_delta,
@@ -1579,7 +1959,12 @@ async def main():
 
     dp.message.register(dynamic_main_menu_router, F.text)
 
-    await dp.start_polling(bot)
+    alarm_task = asyncio.create_task(order_alarm_watcher(bot))
+    try:
+        await dp.start_polling(bot)
+    finally:
+        alarm_task.cancel()
+        await asyncio.gather(alarm_task, return_exceptions=True)
 
 
 if __name__ == "__main__":
