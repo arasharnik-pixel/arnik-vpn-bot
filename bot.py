@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -21,6 +22,23 @@ from aiogram.enums import ParseMode
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ENV_ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
+
+ADMIN_PERMISSIONS = {
+    "orders": "مدیریت سفارش‌ها و ارسال لینک",
+    "pkgs": "مدیریت سرویس‌ها و تعرفه‌ها",
+    "features": "روشن/خاموش امکانات",
+    "payments": "مدیریت پرداخت و کارت",
+    "users": "مدیریت کاربران و اعضا",
+    "wallet": "کیف پول و تراکنش‌ها",
+    "promo": "کد تخفیف و زیرمجموعه",
+    "stats": "گزارش فروش و آمار",
+    "broadcast": "پیام همگانی",
+    "settings": "تنظیمات و بکاپ",
+    "shutdown": "خاموش/روشن کل ربات",
+}
+
+DEFAULT_NEW_ADMIN_PERMS = {k: False for k in ADMIN_PERMISSIONS}
+DEFAULT_NEW_ADMIN_PERMS["orders"] = True
 
 DEFAULT_FEATURES = {
     "feat_buy": "1",
@@ -170,8 +188,13 @@ def db():
                     )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS admins (
                         user_id INTEGER PRIMARY KEY,
+                        permissions TEXT NOT NULL DEFAULT '{}',
                         added_at TEXT NOT NULL
                     )""")
+
+    admin_cols = {r[1] for r in conn.execute("PRAGMA table_info(admins)").fetchall()}
+    if "permissions" not in admin_cols:
+        conn.execute("ALTER TABLE admins ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'")
 
     pkg_cols = {r[1] for r in conn.execute("PRAGMA table_info(packages)").fetchall()}
     if "duration_months" not in pkg_cols:
@@ -272,14 +295,154 @@ def feature_enabled(key):
     return get_setting(key, "1") == "1"
 
 
-def get_all_admin_ids():
+def is_super_admin(user_id: int) -> bool:
+    return user_id in ENV_ADMIN_IDS
+
+
+def get_admin_permissions(user_id: int) -> dict[str, bool]:
+    if is_super_admin(user_id):
+        return {k: True for k in ADMIN_PERMISSIONS}
+    with db() as c:
+        row = c.execute("SELECT permissions FROM admins WHERE user_id=?", (user_id,)).fetchone()
+    if not row:
+        return {}
+    try:
+        parsed = json.loads(row[0] or "{}")
+    except json.JSONDecodeError:
+        parsed = {}
+    return {k: bool(parsed.get(k, False)) for k in ADMIN_PERMISSIONS}
+
+
+def set_admin_permission(user_id: int, perm_key: str, enabled: bool) -> None:
+    if perm_key not in ADMIN_PERMISSIONS or is_super_admin(user_id):
+        return
+    perms = get_admin_permissions(user_id)
+    perms[perm_key] = bool(enabled)
+    with db() as c:
+        c.execute(
+            "UPDATE admins SET permissions=? WHERE user_id=?",
+            (json.dumps(perms, ensure_ascii=False), user_id),
+        )
+        c.commit()
+
+
+def add_or_update_sub_admin(user_id: int, perms: dict[str, bool] | None = None) -> None:
+    if is_super_admin(user_id):
+        return
+    base = {k: False for k in ADMIN_PERMISSIONS}
+    if perms is None:
+        base.update(DEFAULT_NEW_ADMIN_PERMS)
+    else:
+        for k in ADMIN_PERMISSIONS:
+            base[k] = bool(perms.get(k, False))
+    with db() as c:
+        c.execute(
+            "INSERT INTO admins(user_id, permissions, added_at) VALUES(?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET permissions=excluded.permissions",
+            (user_id, json.dumps(base, ensure_ascii=False), datetime.now(timezone.utc).isoformat()),
+        )
+        c.commit()
+
+
+def remove_sub_admin(user_id: int) -> bool:
+    if is_super_admin(user_id):
+        return False
+    with db() as c:
+        cur = c.execute("DELETE FROM admins WHERE user_id=?", (user_id,))
+        c.commit()
+        return cur.rowcount > 0
+
+
+def format_admin_identity(user_id: int) -> str:
+    with db() as c:
+        row = c.execute(
+            "SELECT first_name, username FROM users WHERE user_id=?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return f"<code>{user_id}</code>"
+    fname, uname = row[0] or "", row[1] or ""
+    parts: list[str] = []
+    if fname.strip():
+        parts.append(fname.strip())
+    if uname.strip():
+        parts.append(f"@{uname.strip()}")
+    if parts:
+        return f"{' '.join(parts)} (<code>{user_id}</code>)"
+    return f"<code>{user_id}</code>"
+
+
+def get_all_admin_ids() -> set[int]:
     with db() as c:
         rows = c.execute("SELECT user_id FROM admins").fetchall()
     return set(ENV_ADMIN_IDS) | {r[0] for r in rows}
 
 
-def is_admin(user_id):
+def get_order_handler_admin_ids() -> list[int]:
+    targets = set(ENV_ADMIN_IDS)
+    with db() as c:
+        rows = c.execute("SELECT user_id, permissions FROM admins").fetchall()
+    for uid, raw_perms in rows:
+        try:
+            perms = json.loads(raw_perms or "{}")
+        except json.JSONDecodeError:
+            perms = {}
+        if perms.get("orders"):
+            targets.add(uid)
+    return sorted(targets)
+
+
+def is_admin(user_id: int) -> bool:
     return user_id in get_all_admin_ids()
+
+
+def has_admin_perm(user_id: int, perm_key: str) -> bool:
+    if is_super_admin(user_id):
+        return True
+    if not is_admin(user_id):
+        return False
+    return get_admin_permissions(user_id).get(perm_key, False)
+
+
+def build_admin_panel_kb(user_id: int) -> InlineKeyboardMarkup:
+    perms = get_admin_permissions(user_id)
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if perms.get("pkgs"):
+        rows.append([InlineKeyboardButton(text="🛍 مدیریت سرویس‌ها و تعرفه‌ها", callback_data="adm:pkgs")])
+    if perms.get("features"):
+        rows.append([InlineKeyboardButton(text="⚙️ روشن و خاموش کردن امکانات", callback_data="adm:features")])
+    if perms.get("payments"):
+        rows.append([InlineKeyboardButton(text="💳 مدیریت پرداخت‌ها و شماره کارت", callback_data="adm:payments")])
+    if perms.get("orders"):
+        rows.append([InlineKeyboardButton(text="📦 مدیریت سفارش‌ها و تحویل لینک", callback_data="adm:orders")])
+
+    user_row: list[InlineKeyboardButton] = []
+    if perms.get("users"):
+        user_row.append(InlineKeyboardButton(text="👥 مدیریت کاربران", callback_data="adm:users"))
+        user_row.append(InlineKeyboardButton(text="📋 لیست اعضای ربات", callback_data="adm:members:0"))
+    if user_row:
+        rows.append(user_row)
+
+    if perms.get("wallet"):
+        rows.append([InlineKeyboardButton(text="💰 کیف پول و تراکنش‌ها", callback_data="adm:wallet")])
+    if perms.get("promo"):
+        rows.append([InlineKeyboardButton(text="🎁 کد تخفیف و زیرمجموعه‌گیری", callback_data="adm:promo")])
+    if perms.get("stats"):
+        rows.append([InlineKeyboardButton(text="📊 گزارش فروش و آمار", callback_data="adm:stats:day")])
+    if perms.get("broadcast"):
+        rows.append([InlineKeyboardButton(text="📢 پیام همگانی", callback_data="adm:broadcast")])
+    if perms.get("settings"):
+        rows.append([InlineKeyboardButton(text="🛠 تنظیمات عمومی و پشتیبان‌گیری", callback_data="adm:settings")])
+    if perms.get("shutdown"):
+        rows.append([InlineKeyboardButton(text="🔌 خاموش/روشن کردن کل ربات", callback_data="adm:shutdown")])
+    if is_super_admin(user_id):
+        rows.append([InlineKeyboardButton(text="🔐 مدیریت مدیران و سطح دسترسی", callback_data="adm:admins")])
+
+    if not rows:
+        rows.append([InlineKeyboardButton(text="ℹ️ وضعیت دسترسی‌ها", callback_data="adm:my_perms")])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def ensure_user(user, referrer_id=None):
@@ -354,24 +517,6 @@ class AdminFlow(StatesGroup):
     waiting_broadcast = State()
     waiting_custom_text = State()
     waiting_add_admin = State()
-
-
-admin_main_kb = InlineKeyboardMarkup(
-    inline_keyboard=[
-        [InlineKeyboardButton(text="🛍 مدیریت سرویس‌ها و تعرفه‌ها", callback_data="adm:pkgs")],
-        [InlineKeyboardButton(text="⚙️ روشن و خاموش کردن امکانات", callback_data="adm:features")],
-        [InlineKeyboardButton(text="💳 مدیریت پرداخت‌ها و شماره کارت", callback_data="adm:payments")],
-        [InlineKeyboardButton(text="📦 مدیریت سفارش‌ها و تحویل لینک", callback_data="adm:orders")],
-        [InlineKeyboardButton(text="👥 مدیریت کاربران", callback_data="adm:users"), InlineKeyboardButton(text="📋 لیست اعضای ربات", callback_data="adm:members:0")],
-        [InlineKeyboardButton(text="💰 کیف پول و تراکنش‌ها", callback_data="adm:wallet")],
-        [InlineKeyboardButton(text="🎁 کد تخفیف و زیرمجموعه‌گیری", callback_data="adm:promo")],
-        [InlineKeyboardButton(text="📊 گزارش فروش و آمار", callback_data="adm:stats:day")],
-        [InlineKeyboardButton(text="📢 پیام همگانی", callback_data="adm:broadcast")],
-        [InlineKeyboardButton(text="🛠 تنظیمات عمومی و پشتیبان‌گیری", callback_data="adm:settings")],
-        [InlineKeyboardButton(text="🔌 خاموش/روشن کردن کل ربات", callback_data="adm:shutdown")],
-        [InlineKeyboardButton(text="🔐 مدیریت مدیران و سطح دسترسی", callback_data="adm:admins")],
-    ]
-)
 
 
 def back_to_admin_kb():
@@ -509,6 +654,7 @@ async def order_alarm_watcher(bot: Bot):
                     "FROM orders WHERE status='pending'"
                 ).fetchall()
 
+            targets = get_order_handler_admin_ids()
             for oid, uid, uname, fname, vol, dur, amt, created_str, reminded_str in pending_orders:
                 try:
                     created_dt = datetime.fromisoformat(created_str)
@@ -542,7 +688,7 @@ async def order_alarm_watcher(bot: Bot):
                         f"کاربر: {fname or '-'} (@{uname or 'ندارد'} | <code>{uid}</code>)\n"
                         f"سرویس: {vol} گیگ ({dur_label}) — {amt:,} تومان"
                     )
-                    for aid in get_all_admin_ids():
+                    for aid in targets:
                         try:
                             await bot.send_message(aid, alarm_text, reply_markup=admin_order_kb(oid, "pending"))
                         except Exception:
@@ -887,7 +1033,7 @@ async def notify_admins_order(bot: Bot, user, order_id, volume, duration_months,
         f"وضعیت: {STATUS_LABELS['pending']}\n\n"
         "برای تحویل سرویس، روی «🔗 ارسال لینک اتصال» بزنید و لینک را بفرستید."
     )
-    for aid in get_all_admin_ids():
+    for aid in get_order_handler_admin_ids():
         try:
             if photo_id:
                 await bot.send_photo(aid, photo_id, caption=caption, reply_markup=admin_order_kb(order_id, "pending"))
@@ -971,6 +1117,8 @@ async def wallet_topup_receipt(message: Message, state: FSMContext, bot: Bot):
     await message.answer("✅ درخواست شارژ و رسید شما برای مدیر ارسال شد.", reply_markup=build_main_kb())
 
     for aid in get_all_admin_ids():
+        if not has_admin_perm(aid, "wallet"):
+            continue
         try:
             await bot.send_photo(
                 aid,
@@ -1090,7 +1238,7 @@ async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot
         await support_menu(message, state)
 
 
-# ------------------ پنل مدیریت ------------------ #
+# ------------------ پنل مدیریت و دسترسی‌ها ------------------ #
 
 async def render_admin_packages(message: Message, edit: bool = True):
     with db() as c:
@@ -1216,16 +1364,93 @@ async def render_shutdown_menu(message: Message, edit: bool = True):
         await message.answer(text, reply_markup=kb)
 
 
+async def render_admins_list(message: Message, edit: bool = True):
+    super_lines = [
+        f"• {format_admin_identity(aid)} — مدیر کل (دسترسی کامل)"
+        for aid in sorted(ENV_ADMIN_IDS)
+    ]
+    with db() as c:
+        sub_rows = c.execute("SELECT user_id, permissions FROM admins ORDER BY user_id ASC").fetchall()
+
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    sub_lines: list[str] = []
+    for uid, raw_perms in sub_rows:
+        if uid in ENV_ADMIN_IDS:
+            continue
+        perms = get_admin_permissions(uid)
+        active_titles = [title for key, title in ADMIN_PERMISSIONS.items() if perms.get(key)]
+        summary = "، ".join(active_titles) if active_titles else "بدون مجوز فعال"
+        sub_lines.append(f"• {format_admin_identity(uid)} | دسترسی‌ها: {summary}")
+        kb_rows.append([
+            InlineKeyboardButton(text=f"⚙️ دسترسی‌های {uid}", callback_data=f"adm:cfg:{uid}"),
+            InlineKeyboardButton(text=f"🗑 حذف {uid}", callback_data=f"adm:rem:{uid}"),
+        ])
+
+    kb_rows.append([InlineKeyboardButton(text="➕ افزودن مدیر جدید", callback_data="adm:add_admin")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")])
+
+    text = (
+        "🔐 <b>مدیریت مدیران و سطح دسترسی</b>\n\n"
+        "<b>مدیران کل:</b>\n"
+        + ("\n".join(super_lines) if super_lines else "• ثبت نشده")
+        + "\n\n<b>مدیرهای فرعی (قابل محدودسازی و حذف):</b>\n"
+        + ("\n".join(sub_lines) if sub_lines else "• هیچ مدیر فرعی ثبت نشده است.")
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def render_admin_perm_config(message: Message, target_uid: int, edit: bool = True):
+    if is_super_admin(target_uid):
+        await render_admins_list(message, edit=edit)
+        return
+
+    perms = get_admin_permissions(target_uid)
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for key, label in ADMIN_PERMISSIONS.items():
+        enabled = perms.get(key, False)
+        badge = "✅ مجاز" if enabled else "⛔️ ممنوع"
+        kb_rows.append([
+            InlineKeyboardButton(text=f"{label}: {badge}", callback_data=f"adm:ptog:{target_uid}:{key}")
+        ])
+
+    kb_rows.append([
+        InlineKeyboardButton(text="📦 فقط تایید سفارش و لینک", callback_data=f"adm:preset_orders:{target_uid}"),
+        InlineKeyboardButton(text="🔓 همه مجوزها", callback_data=f"adm:preset_all:{target_uid}"),
+    ])
+    kb_rows.append([InlineKeyboardButton(text="🔒 لغو همه مجوزها", callback_data=f"adm:preset_none:{target_uid}")])
+    kb_rows.append([InlineKeyboardButton(text="🗑 حذف این مدیر", callback_data=f"adm:rem:{target_uid}")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت به لیست مدیران", callback_data="adm:admins")])
+
+    text = (
+        f"⚙️ <b>تنظیم محدودیت و دسترسی مدیر</b>\n"
+        f"مدیر: {format_admin_identity(target_uid)}\n\n"
+        "روی هر گزینه بزنید تا وضعیت مجوز تغییر کند:"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
 async def admin_panel(message: Message, state: FSMContext):
     await state.clear()
     if not is_admin(message.from_user.id):
         await message.answer("شما دسترسی مدیر ندارید.")
         return
-    await message.answer("🛠 <b>پنل مدیریت Arnik Vpn</b>\nیک بخش را انتخاب کنید:", reply_markup=admin_main_kb)
+    await message.answer(
+        "🛠 <b>پنل مدیریت Arnik Vpn</b>\nیک بخش را انتخاب کنید:",
+        reply_markup=build_admin_panel_kb(message.from_user.id),
+    )
 
 
 async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
-    if not is_admin(call.from_user.id):
+    uid_actor = call.from_user.id
+    if not is_admin(uid_actor):
         await call.answer("دسترسی ندارید.", show_alert=True)
         return
 
@@ -1233,16 +1458,33 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
     if data == "adm:home":
         await state.clear()
-        await call.message.edit_text("🛠 <b>پنل مدیریت Arnik Vpn</b>\nیک بخش را انتخاب کنید:", reply_markup=admin_main_kb)
+        await call.message.edit_text(
+            "🛠 <b>پنل مدیریت Arnik Vpn</b>\nیک بخش را انتخاب کنید:",
+            reply_markup=build_admin_panel_kb(uid_actor),
+        )
+        await call.answer()
+        return
+
+    if data == "adm:my_perms":
+        perms = get_admin_permissions(uid_actor)
+        active = [title for k, title in ADMIN_PERMISSIONS.items() if perms.get(k)]
+        txt = "ℹ️ <b>دسترسی‌های فعلی شما:</b>\n" + ("\n".join(f"• {t}" for t in active) if active else "• هیچ دسترسی فعالی ندارید.")
+        await call.message.edit_text(txt, reply_markup=back_to_admin_kb())
         await call.answer()
         return
 
     if data == "adm:pkgs":
+        if not has_admin_perm(uid_actor, "pkgs"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await render_admin_packages(call.message, edit=True)
         await call.answer()
         return
 
     if data == "apkg:add":
+        if not has_admin_perm(uid_actor, "pkgs"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_add_pkg)
         await call.message.answer(
             "حجم، قیمت و مدت (<code>1</code> برای یک ماهه یا <code>3</code> برای سه ماهه) را با فاصله وارد کنید:\n"
@@ -1254,6 +1496,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("apkg:edit:"):
+        if not has_admin_perm(uid_actor, "pkgs"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         pid = int(data.split(":")[2])
         await state.update_data(edit_pkg_id=pid)
         await state.set_state(AdminFlow.waiting_edit_pkg)
@@ -1265,6 +1510,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("apkg:del:"):
+        if not has_admin_perm(uid_actor, "pkgs"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         pid = int(data.split(":")[2])
         with db() as c:
             c.execute("DELETE FROM packages WHERE id=?", (pid,))
@@ -1274,6 +1522,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:features":
+        if not has_admin_perm(uid_actor, "features"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         rows = []
         for key, label in FEATURE_LABELS.items():
             enabled = feature_enabled(key)
@@ -1285,6 +1536,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("feat:toggle:"):
+        if not has_admin_perm(uid_actor, "features"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         key = data.split(":")[2]
         cur_val = "0" if feature_enabled(key) else "1"
         set_setting(key, cur_val)
@@ -1299,11 +1553,17 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:shutdown":
+        if not has_admin_perm(uid_actor, "shutdown"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await render_shutdown_menu(call.message, edit=True)
         await call.answer()
         return
 
     if data == "shutdown:toggle":
+        if not has_admin_perm(uid_actor, "shutdown"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         new_val = "0" if is_bot_shutdown() else "1"
         set_setting("bot_shutdown", new_val)
         await render_shutdown_menu(call.message, edit=True)
@@ -1311,6 +1571,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:payments":
+        if not has_admin_perm(uid_actor, "payments"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         card = get_setting("bank_details", "تنظیم نشده")
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
@@ -1326,12 +1589,18 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "setcard":
+        if not has_admin_perm(uid_actor, "payments"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_card)
         await call.message.answer("اطلاعات کارت یا حساب جدید را در یک پیام ارسال کنید یا /cancel بزنید:")
         await call.answer()
         return
 
     if data == "adm:orders":
+        if not has_admin_perm(uid_actor, "orders"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         with db() as c:
             rows = c.execute(
                 "SELECT id, user_id, volume, duration_months, amount, pay_method, status FROM orders ORDER BY id DESC LIMIT 10"
@@ -1352,6 +1621,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("link:"):
+        if not has_admin_perm(uid_actor, "orders"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         order_id = int(data.split(":")[1])
         with db() as c:
             row = c.execute("SELECT user_id FROM orders WHERE id=?", (order_id,)).fetchone()
@@ -1365,6 +1637,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("reject:"):
+        if not has_admin_perm(uid_actor, "orders"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         order_id = int(data.split(":")[1])
         with db() as c:
             row = c.execute("SELECT user_id FROM orders WHERE id=?", (order_id,)).fetchone()
@@ -1378,18 +1653,27 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:users":
+        if not has_admin_perm(uid_actor, "users"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_user_lookup)
         await call.message.answer("شناسه عددی کاربر تلگرام را ارسال کنید یا /cancel بزنید:", reply_markup=back_to_admin_kb())
         await call.answer()
         return
 
     if data.startswith("adm:members:"):
+        if not has_admin_perm(uid_actor, "users"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         page = int(data.split(":")[2])
         await render_members_page(call.message, page=page, edit=True)
         await call.answer()
         return
 
     if data.startswith("usr:block:"):
+        if not has_admin_perm(uid_actor, "users"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         uid = int(data.split(":")[2])
         with db() as c:
             cur = c.execute("SELECT is_blocked FROM users WHERE user_id=?", (uid,)).fetchone()
@@ -1401,6 +1685,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("usr:bal:"):
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         uid = int(data.split(":")[2])
         await state.update_data(target_user_id=uid)
         await state.set_state(AdminFlow.waiting_user_bal_delta)
@@ -1411,6 +1698,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:wallet":
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         with db() as c:
             txs = c.execute(
                 "SELECT id, user_id, amount, tx_type, description FROM transactions ORDER BY id DESC LIMIT 10"
@@ -1433,11 +1723,17 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:promo":
+        if not has_admin_perm(uid_actor, "promo"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await render_promo_menu(call.message, edit=True)
         await call.answer()
         return
 
     if data == "promo:add_disc":
+        if not has_admin_perm(uid_actor, "promo"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_discount_create)
         await call.message.answer(
             "کد، نوع (<code>percent</code> یا <code>fixed</code>) و مقدار را با فاصله وارد کنید:\n"
@@ -1447,6 +1743,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("disc:edit:"):
+        if not has_admin_perm(uid_actor, "promo"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         code = data.split(":", 2)[2].upper()
         await state.update_data(edit_discount_code=code)
         await state.set_state(AdminFlow.waiting_discount_edit)
@@ -1458,6 +1757,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("disc:del:"):
+        if not has_admin_perm(uid_actor, "promo"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         code = data.split(":", 2)[2].upper()
         with db() as c:
             c.execute("DELETE FROM discounts WHERE UPPER(code)=?", (code,))
@@ -1467,12 +1769,18 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "promo:set_ref":
+        if not has_admin_perm(uid_actor, "promo"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_ref_percent)
         await call.message.answer("درصد پورسانت زیرمجموعه را وارد کنید (مثال: <code>10</code>):")
         await call.answer()
         return
 
     if data.startswith("adm:stats:"):
+        if not has_admin_perm(uid_actor, "stats"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         period = data.split(":")[2]
         text, _ = build_stats_report(period)
         await call.message.edit_text(text, reply_markup=build_stats_kb(period))
@@ -1480,6 +1788,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data.startswith("stats:save:"):
+        if not has_admin_perm(uid_actor, "stats"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         period = data.split(":")[2]
         _, info = build_stats_report(period)
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -1503,6 +1814,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "stats:reset_ask":
+        if not has_admin_perm(uid_actor, "stats"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [
@@ -1519,6 +1833,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "stats:reset_confirm":
+        if not has_admin_perm(uid_actor, "stats"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         _, info = build_stats_report("month")
         now = datetime.now(timezone.utc)
         content = (
@@ -1544,12 +1861,18 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:broadcast":
+        if not has_admin_perm(uid_actor, "broadcast"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_broadcast)
         await call.message.answer("متن پیام همگانی را ارسال کنید تا برای کاربران فرستاده شود یا /cancel بزنید:")
         await call.answer()
         return
 
     if data == "adm:settings":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
                 [InlineKeyboardButton(text="📝 ویرایش متن‌ها و عنوان‌ها", callback_data="set:texts")],
@@ -1564,6 +1887,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "set:texts":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         rows = [[InlineKeyboardButton(text=label, callback_data=f"edittxt:{key}")] for key, label in TEXT_LABELS.items()]
         rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:settings")])
         await call.message.edit_text(
@@ -1574,6 +1900,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "set:btns":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         rows = [[InlineKeyboardButton(text=label, callback_data=f"edittxt:{key}")] for key, label in BUTTON_LABELS.items()]
         rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:settings")])
         await call.message.edit_text(
@@ -1584,6 +1913,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "set:subbtns":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         rows = [[InlineKeyboardButton(text=label, callback_data=f"edittxt:{key}")] for key, label in SUB_BUTTON_LABELS.items()]
         rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:settings")])
         await call.message.edit_text(
@@ -1595,6 +1927,12 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
     if data.startswith("edittxt:"):
         key = data.split(":", 1)[1]
+        if key == "shutdown_message" and not has_admin_perm(uid_actor, "shutdown"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        if key != "shutdown_message" and not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         label = TEXT_LABELS.get(key) or BUTTON_LABELS.get(key) or SUB_BUTTON_LABELS.get(key)
         if not label:
             await call.answer()
@@ -1612,6 +1950,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "set:backup":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
         try:
             with open(DB_PATH, "rb") as f:
                 raw_bytes = f.read()
@@ -1623,22 +1964,88 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     if data == "adm:admins":
-        all_ids = sorted(get_all_admin_ids())
-        id_lines = "\n".join(f"• <code>{aid}</code>" for aid in all_ids) or "هیچ مدیری ثبت نشده"
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="➕ افزودن مدیر جدید", callback_data="adm:add_admin")],
-                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
-            ]
-        )
-        await call.message.edit_text(f"🔐 <b>مدیریت مدیران و سطح دسترسی</b>\n\nمدیران فعلی:\n{id_lines}", reply_markup=kb)
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل به مدیریت مدیران دسترسی دارد.", show_alert=True)
+            return
+        await render_admins_list(call.message, edit=True)
         await call.answer()
         return
 
     if data == "adm:add_admin":
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند مدیر جدید اضافه کند.", show_alert=True)
+            return
         await state.set_state(AdminFlow.waiting_add_admin)
-        await call.message.answer("شناسه عددی تلگرام مدیر جدید را ارسال کنید:")
+        await call.message.answer(
+            "شناسه عددی تلگرام مدیر جدید را ارسال کنید (به‌صورت پیش‌فرض فقط دسترسی تایید سفارش و ارسال لینک فعال می‌شود و بعداً می‌توانید تغییر دهید):"
+        )
         await call.answer()
+        return
+
+    if data.startswith("adm:cfg:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند دسترسی‌ها را تغییر دهد.", show_alert=True)
+            return
+        target_uid = int(data.split(":")[2])
+        await render_admin_perm_config(call.message, target_uid, edit=True)
+        await call.answer()
+        return
+
+    if data.startswith("adm:ptog:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند دسترسی‌ها را تغییر دهد.", show_alert=True)
+            return
+        _, _, raw_uid, perm_key = data.split(":", 3)
+        target_uid = int(raw_uid)
+        cur_perms = get_admin_permissions(target_uid)
+        set_admin_permission(target_uid, perm_key, not cur_perms.get(perm_key, False))
+        await render_admin_perm_config(call.message, target_uid, edit=True)
+        await call.answer("مجوز به‌روزرسانی شد.")
+        return
+
+    if data.startswith("adm:preset_orders:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند دسترسی‌ها را تغییر دهد.", show_alert=True)
+            return
+        target_uid = int(data.split(":")[2])
+        preset = {k: False for k in ADMIN_PERMISSIONS}
+        preset["orders"] = True
+        add_or_update_sub_admin(target_uid, preset)
+        await render_admin_perm_config(call.message, target_uid, edit=True)
+        await call.answer("فقط دسترسی سفارش‌ها فعال شد.")
+        return
+
+    if data.startswith("adm:preset_all:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند دسترسی‌ها را تغییر دهد.", show_alert=True)
+            return
+        target_uid = int(data.split(":")[2])
+        add_or_update_sub_admin(target_uid, {k: True for k in ADMIN_PERMISSIONS})
+        await render_admin_perm_config(call.message, target_uid, edit=True)
+        await call.answer("همه دسترسی‌ها فعال شدند.")
+        return
+
+    if data.startswith("adm:preset_none:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند دسترسی‌ها را تغییر دهد.", show_alert=True)
+            return
+        target_uid = int(data.split(":")[2])
+        add_or_update_sub_admin(target_uid, {k: False for k in ADMIN_PERMISSIONS})
+        await render_admin_perm_config(call.message, target_uid, edit=True)
+        await call.answer("همه دسترسی‌ها غیرفعال شدند.")
+        return
+
+    if data.startswith("adm:rem:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("فقط مدیر کل می‌تواند مدیر حذف کند.", show_alert=True)
+            return
+        target_uid = int(data.split(":")[2])
+        if is_super_admin(target_uid):
+            await call.answer("مدیر کل قابل حذف نیست.", show_alert=True)
+            return
+        remove_sub_admin(target_uid)
+        await render_admins_list(call.message, edit=True)
+        await call.answer(f"مدیر {target_uid} حذف شد.")
         return
 
     await call.answer()
@@ -1674,18 +2081,27 @@ async def show_user_card(message: Message, uid: int):
 
 
 async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
-    if not is_admin(message.from_user.id):
+    uid_actor = message.from_user.id
+    if not is_admin(uid_actor):
         return
     cur_state = await state.get_state()
     txt = (message.text or "").strip()
 
     if cur_state == AdminFlow.waiting_card.state:
+        if not has_admin_perm(uid_actor, "payments"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         set_setting("bank_details", txt)
         await state.clear()
         await message.answer("✅ اطلاعات حساب ذخیره شد.", reply_markup=back_to_admin_kb())
         return
 
     if cur_state == AdminFlow.waiting_link.state:
+        if not has_admin_perm(uid_actor, "orders"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         data = await state.get_data()
         oid, cid = data["order_id"], data["customer_id"]
         try:
@@ -1717,6 +2133,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_reject_reason.state:
+        if not has_admin_perm(uid_actor, "orders"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         data = await state.get_data()
         oid, cid = data["order_id"], data["customer_id"]
         reason = None if txt == "بدون توضیح" else txt
@@ -1736,6 +2156,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_add_pkg.state:
+        if not has_admin_perm(uid_actor, "pkgs"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         parts = txt.split()
         if len(parts) not in {2, 3} or not parts[0].isdigit() or not parts[1].isdigit():
             await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3)</code> (مثال: <code>30 140000 1</code>)")
@@ -1752,6 +2176,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_edit_pkg.state:
+        if not has_admin_perm(uid_actor, "pkgs"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         parts = txt.split()
         if len(parts) not in {2, 3} or not parts[0].isdigit() or not parts[1].isdigit():
             await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3)</code>")
@@ -1769,6 +2197,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_discount_create.state:
+        if not has_admin_perm(uid_actor, "promo"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         parts = txt.split()
         if len(parts) != 3 or parts[1] not in {"percent", "fixed"} or not parts[2].isdigit():
             await message.answer("فرمت نامعتبر است. مثال: <code>OFF15 percent 15</code>")
@@ -1786,6 +2218,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_discount_edit.state:
+        if not has_admin_perm(uid_actor, "promo"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         parts = txt.split()
         if len(parts) != 2 or parts[0] not in {"percent", "fixed"} or not parts[1].isdigit():
             await message.answer("فرمت نامعتبر است. مثال: <code>percent 25</code> یا <code>fixed 15000</code>")
@@ -1802,6 +2238,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_ref_percent.state:
+        if not has_admin_perm(uid_actor, "promo"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         if not txt.isdigit() or int(txt) < 0 or int(txt) > 100:
             await message.answer("عدد بین ۰ تا ۱۰۰ وارد کنید:")
             return
@@ -1811,6 +2251,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_user_lookup.state:
+        if not has_admin_perm(uid_actor, "users"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         if not txt.isdigit():
             await message.answer("شناسه عددی وارد کنید:")
             return
@@ -1819,6 +2263,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_user_bal_delta.state:
+        if not has_admin_perm(uid_actor, "wallet"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         clean_num = txt.lstrip("-")
         if not txt or not clean_num.isdigit():
             await message.answer("عدد صحیح (مثبت یا منفی) وارد کنید:")
@@ -1831,6 +2279,10 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_broadcast.state:
+        if not has_admin_perm(uid_actor, "broadcast"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         await state.clear()
         with db() as c:
             uids = [r[0] for r in c.execute("SELECT user_id FROM users WHERE is_blocked=0").fetchall()]
@@ -1846,6 +2298,14 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
 
     if cur_state == AdminFlow.waiting_custom_text.state:
         key = (await state.get_data()).get("edit_text_key")
+        if key == "shutdown_message" and not has_admin_perm(uid_actor, "shutdown"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
+        if key != "shutdown_message" and not has_admin_perm(uid_actor, "settings"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
         if key:
             set_setting(key, txt)
         await state.clear()
@@ -1857,29 +2317,30 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
 
     if cur_state == AdminFlow.waiting_add_admin.state:
+        if not is_super_admin(uid_actor):
+            await state.clear()
+            await message.answer("فقط مدیر کل می‌تواند مدیر جدید اضافه کند.")
+            return
         if not txt.isdigit():
             await message.answer("شناسه عددی معتبر وارد کنید:")
             return
-        with db() as c:
-            c.execute("INSERT OR IGNORE INTO admins(user_id, added_at) VALUES(?,?)", (int(txt), datetime.now(timezone.utc).isoformat()))
-            c.commit()
+        new_uid = int(txt)
+        if is_super_admin(new_uid):
+            await state.clear()
+            await message.answer("این شناسه از قبل در مدیران کل قرار دارد.", reply_markup=back_to_admin_kb())
+            return
+        add_or_update_sub_admin(new_uid)
         await state.clear()
-        await message.answer(f"✅ مدیر <code>{txt}</code> اضافه شد.", reply_markup=back_to_admin_kb())
+        await message.answer(
+            f"✅ مدیر {format_admin_identity(new_uid)} با دسترسی پیش‌فرض «تایید سفارش و ارسال لینک» اضافه شد.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="⚙️ ویرایش دسترسی‌های این مدیر", callback_data=f"adm:cfg:{new_uid}")],
+                    [InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")],
+                ]
+            ),
+        )
         return
-
-
-async def shutdown_guard_message(message: Message, state: FSMContext):
-    if is_bot_shutdown() and not is_admin(message.from_user.id):
-        await message.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]))
-        return True
-    return False
-
-
-async def shutdown_guard_callback(call: CallbackQuery):
-    if is_bot_shutdown() and not is_admin(call.from_user.id):
-        await call.answer(get_setting("shutdown_message", DEFAULT_TEXTS["shutdown_message"]), show_alert=True)
-        return True
-    return False
 
 
 async def main():
