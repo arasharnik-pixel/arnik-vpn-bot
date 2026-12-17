@@ -49,13 +49,33 @@ DEFAULT_BUTTONS = {
 }
 
 BUTTON_LABELS = {
-    "btn_buy": "کلید: خرید سرویس حجمی",
-    "btn_wallet": "کلید: کیف پول",
-    "btn_account": "کلید: حساب کاربری",
-    "btn_orders": "کلید: مدیریت اشتراک‌ها",
-    "btn_referral": "کلید: دعوت دوستان",
-    "btn_guide": "کلید: آموزش‌ها",
-    "btn_support": "کلید: پشتیبانی",
+    "btn_buy": "کلید اصلی: خرید سرویس حجمی",
+    "btn_wallet": "کلید اصلی: کیف پول",
+    "btn_account": "کلید اصلی: حساب کاربری",
+    "btn_orders": "کلید اصلی: مدیریت اشتراک‌ها",
+    "btn_referral": "کلید اصلی: دعوت دوستان",
+    "btn_guide": "کلید اصلی: آموزش‌ها",
+    "btn_support": "کلید اصلی: پشتیبانی",
+}
+
+DEFAULT_SUB_BUTTONS = {
+    "sub_dur_1": "🗓 یک ماهه",
+    "sub_dur_3": "🗓 سه ماهه",
+    "sub_dur_back": "↩️ تغییر مدت‌زمان",
+    "sub_chk_disc": "🎁 وارد کردن کد تخفیف",
+    "sub_chk_wallet": "💰 پرداخت از طریق کیف پول",
+    "sub_chk_card": "💳 پرداخت کارت‌به‌کارت و ارسال رسید",
+    "sub_wallet_topup": "➕ درخواست شارژ کیف پول",
+}
+
+SUB_BUTTON_LABELS = {
+    "sub_dur_1": "زیرمنوی خرید: یک ماهه",
+    "sub_dur_3": "زیرمنوی خرید: سه ماهه",
+    "sub_dur_back": "زیرمنوی سرویس‌ها: تغییر مدت‌زمان",
+    "sub_chk_disc": "زیرمنوی پیش‌فاکتور: کد تخفیف",
+    "sub_chk_wallet": "زیرمنوی پیش‌فاکتور: پرداخت کیف پول",
+    "sub_chk_card": "زیرمنوی پیش‌فاکتور: پرداخت کارت‌به‌کارت",
+    "sub_wallet_topup": "زیرمنوی کیف پول: درخواست شارژ",
 }
 
 DEFAULT_TEXTS = {
@@ -181,6 +201,9 @@ def db():
     for k, v in DEFAULT_BUTTONS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
 
+    for k, v in DEFAULT_SUB_BUTTONS.items():
+        conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
+
     for k, v in DEFAULT_TEXTS.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
 
@@ -206,6 +229,21 @@ def set_setting(key, value):
 
 def get_btn(key):
     return get_setting(key, DEFAULT_BUTTONS[key])
+
+
+def get_sub_btn(key):
+    return get_setting(key, DEFAULT_SUB_BUTTONS[key])
+
+
+def build_duration_kb():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=get_sub_btn("sub_dur_1"), callback_data="dur:1"),
+                InlineKeyboardButton(text=get_sub_btn("sub_dur_3"), callback_data="dur:3"),
+            ]
+        ]
+    )
 
 
 def build_main_kb():
@@ -396,15 +434,7 @@ async def buy_menu(message: Message, state: FSMContext):
         return
 
     prompt = get_setting("txt_duration_prompt", DEFAULT_TEXTS["txt_duration_prompt"])
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🗓 یک ماهه", callback_data="dur:1"),
-                InlineKeyboardButton(text="🗓 سه ماهه", callback_data="dur:3"),
-            ]
-        ]
-    )
-    await message.answer(prompt, reply_markup=kb)
+    await message.answer(prompt, reply_markup=build_duration_kb())
 
 
 async def choose_duration(call: CallbackQuery, state: FSMContext):
@@ -440,7 +470,7 @@ async def choose_duration(call: CallbackQuery, state: FSMContext):
             row = []
     if row:
         rows.append(row)
-    rows.append([InlineKeyboardButton(text="↩️ تغییر مدت‌زمان", callback_data="dur:back")])
+    rows.append([InlineKeyboardButton(text=get_sub_btn("sub_dur_back"), callback_data="dur:back")])
 
     header = get_setting("txt_buy_header", DEFAULT_TEXTS["txt_buy_header"])
     dur_label = "یک ماهه" if months == 1 else "سه ماهه"
@@ -453,15 +483,7 @@ async def choose_duration(call: CallbackQuery, state: FSMContext):
 
 async def duration_back(call: CallbackQuery):
     prompt = get_setting("txt_duration_prompt", DEFAULT_TEXTS["txt_duration_prompt"])
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(text="🗓 یک ماهه", callback_data="dur:1"),
-                InlineKeyboardButton(text="🗓 سه ماهه", callback_data="dur:3"),
-            ]
-        ]
-    )
-    await call.message.edit_text(prompt, reply_markup=kb)
+    await call.message.edit_text(prompt, reply_markup=build_duration_kb())
     await call.answer()
 
 
@@ -497,11 +519,11 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
         discount_code=None,
         discount_amount=0,
     )
-    await show_checkout_summary(call.message, state)
+    await show_checkout_summary(call.message, state, user_id=call.from_user.id)
     await call.answer()
 
 
-async def show_checkout_summary(msg: Message, state: FSMContext):
+async def show_checkout_summary(msg: Message, state: FSMContext, user_id: int | None = None):
     data = await state.get_data()
     vol = data["volume"]
     dur = data.get("duration_months", 1)
@@ -510,7 +532,8 @@ async def show_checkout_summary(msg: Message, state: FSMContext):
     disc_amt = data.get("discount_amount", 0)
     final = max(0, orig - disc_amt)
     d_code = data.get("discount_code")
-    bal = get_balance(msg.chat.id)
+    target_uid = user_id or msg.chat.id
+    bal = get_balance(target_uid)
 
     inv_header = get_setting("txt_invoice_header", DEFAULT_TEXTS["txt_invoice_header"])
     lines = [
@@ -530,11 +553,11 @@ async def show_checkout_summary(msg: Message, state: FSMContext):
 
     btns = []
     if feature_enabled("feat_discount") and not d_code:
-        btns.append([InlineKeyboardButton(text="🎁 وارد کردن کد تخفیف", callback_data="checkout:disc")])
-    if feature_enabled("feat_wallet") and bal >= final:
-        btns.append([InlineKeyboardButton(text="💰 پرداخت از کیف پول", callback_data="checkout:wallet")])
+        btns.append([InlineKeyboardButton(text=get_sub_btn("sub_chk_disc"), callback_data="checkout:disc")])
+    if feature_enabled("feat_wallet"):
+        btns.append([InlineKeyboardButton(text=get_sub_btn("sub_chk_wallet"), callback_data="checkout:wallet")])
     if feature_enabled("feat_card_pay"):
-        btns.append([InlineKeyboardButton(text="💳 پرداخت کارت‌به‌کارت و ارسال رسید", callback_data="checkout:card")])
+        btns.append([InlineKeyboardButton(text=get_sub_btn("sub_chk_card"), callback_data="checkout:card")])
 
     if not btns:
         await msg.answer("در حال حاضر هیچ روش پرداخت فعالی برای این سفارش در دسترس نیست.")
@@ -561,6 +584,7 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
     final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
     user = call.from_user
+    ensure_user(user)
 
     if action == "wallet":
         if not feature_enabled("feat_wallet"):
@@ -568,7 +592,10 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             return
         bal = get_balance(user.id)
         if bal < final:
-            await call.answer("موجودی کیف پول کافی نیست.", show_alert=True)
+            await call.answer(
+                f"موجودی کیف پول شما ({bal:,} تومان) برای پرداخت {final:,} تومان کافی نیست.",
+                show_alert=True,
+            )
             return
 
         with db() as c:
@@ -594,12 +621,25 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             c.commit()
 
         add_balance(user.id, -final, "order_pay", f"پرداخت سفارش #{order_id}")
+        rem_bal = get_balance(user.id)
         await state.clear()
         await call.message.answer(
-            f"✅ مبلغ {final:,} تومان از کیف پول شما کسر و سفارش <b>#{order_id}</b> ثبت شد. لینک اتصال پس از تایید مدیر ارسال می‌شود.",
+            f"✅ پرداخت از طریق کیف پول با موفقیت انجام شد و مبلغ <b>{final:,} تومان</b> از شارژ شما کسر گردید.\n"
+            f"شماره سفارش: <b>#{order_id}</b>\n"
+            f"موجودی باقیمانده کیف پول: <b>{rem_bal:,} تومان</b>\n\n"
+            "لینک اتصال پس از بررسی و تایید مدیر برای شما ارسال می‌شود.",
             reply_markup=build_main_kb(),
         )
-        await notify_admins_order(bot, user, order_id, data["volume"], data.get("duration_months", 1), final, "کیف پول", None)
+        await notify_admins_order(
+            bot,
+            user,
+            order_id,
+            data["volume"],
+            data.get("duration_months", 1),
+            final,
+            "کیف پول (کسر خودکار)",
+            None,
+        )
         await call.answer()
         return
 
@@ -630,7 +670,7 @@ async def apply_discount_msg(message: Message, state: FSMContext):
     await state.update_data(discount_code=d_code, discount_amount=disc_amt)
     await state.set_state(None)
     await message.answer(f"✅ {msg_text}")
-    await show_checkout_summary(message, state)
+    await show_checkout_summary(message, state, user_id=message.from_user.id)
 
 
 async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
@@ -682,7 +722,8 @@ async def notify_admins_order(bot: Bot, user, order_id, volume, duration_months,
         f"حجم: {volume} گیگابایت ({dur_label})\n"
         f"مبلغ: {amount:,} تومان\n"
         f"روش پرداخت: {pay_label}\n"
-        f"وضعیت: {STATUS_LABELS['pending']}"
+        f"وضعیت: {STATUS_LABELS['pending']}\n\n"
+        "برای تحویل سرویس، روی «🔗 ارسال لینک اتصال» بزنید و لینک را بفرستید."
     )
     for aid in get_all_admin_ids():
         try:
@@ -725,7 +766,7 @@ async def wallet_menu(message: Message, state: FSMContext):
             lines.append(f"• {sign}{amt:,} تومان — {desc or 'تراکنش'}")
 
     kb = InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="➕ درخواست شارژ کیف پول", callback_data="wallet:topup")]]
+        inline_keyboard=[[InlineKeyboardButton(text=get_sub_btn("sub_wallet_topup"), callback_data="wallet:topup")]]
     )
     await message.answer("\n".join(lines), reply_markup=kb)
 
@@ -1187,6 +1228,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             inline_keyboard=[
                 [InlineKeyboardButton(text="📝 ویرایش متن‌ها و عنوان‌ها", callback_data="set:texts")],
                 [InlineKeyboardButton(text="🎛 ویرایش متن کلیدهای منو", callback_data="set:btns")],
+                [InlineKeyboardButton(text="🔘 ویرایش عنوان دکمه‌های زیرمنو", callback_data="set:subbtns")],
                 [InlineKeyboardButton(text="💾 دریافت بکاپ دیتابیس", callback_data="set:backup")],
                 [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
             ]
@@ -1215,13 +1257,23 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
+    if data == "set:subbtns":
+        rows = [[InlineKeyboardButton(text=label, callback_data=f"edittxt:{key}")] for key, label in SUB_BUTTON_LABELS.items()]
+        rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:settings")])
+        await call.message.edit_text(
+            "🔘 <b>ویرایش عنوان دکمه‌های زیرمنو</b>\nعنوان کدام دکمه زیرمنو را می‌خواهید تغییر دهید؟",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+        )
+        await call.answer()
+        return
+
     if data.startswith("edittxt:"):
         key = data.split(":")[1]
-        label = TEXT_LABELS.get(key) or BUTTON_LABELS.get(key)
+        label = TEXT_LABELS.get(key) or BUTTON_LABELS.get(key) or SUB_BUTTON_LABELS.get(key)
         if not label:
             await call.answer()
             return
-        default_val = DEFAULT_TEXTS.get(key) or DEFAULT_BUTTONS.get(key, "")
+        default_val = DEFAULT_TEXTS.get(key) or DEFAULT_BUTTONS.get(key) or DEFAULT_SUB_BUTTONS.get(key, "")
         cur_text = get_setting(key, default_val)
         await state.update_data(edit_text_key=key)
         await state.set_state(AdminFlow.waiting_custom_text)
