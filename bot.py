@@ -141,6 +141,7 @@ def db():
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
                         volume INTEGER NOT NULL,
                         price INTEGER NOT NULL,
+                        cost_price INTEGER NOT NULL DEFAULT 0,
                         duration_months INTEGER NOT NULL DEFAULT 1,
                         is_active INTEGER NOT NULL DEFAULT 1
                     )""")
@@ -162,6 +163,7 @@ def db():
                         volume INTEGER NOT NULL,
                         duration_months INTEGER NOT NULL DEFAULT 1,
                         amount INTEGER NOT NULL,
+                        cost_price INTEGER NOT NULL DEFAULT 0,
                         discount_code TEXT,
                         discount_amount INTEGER NOT NULL DEFAULT 0,
                         pay_method TEXT NOT NULL DEFAULT 'card',
@@ -199,11 +201,14 @@ def db():
     pkg_cols = {r[1] for r in conn.execute("PRAGMA table_info(packages)").fetchall()}
     if "duration_months" not in pkg_cols:
         conn.execute("ALTER TABLE packages ADD COLUMN duration_months INTEGER NOT NULL DEFAULT 1")
+    if "cost_price" not in pkg_cols:
+        conn.execute("ALTER TABLE packages ADD COLUMN cost_price INTEGER NOT NULL DEFAULT 0")
 
     order_cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     for col, ddl in [
         ("package_id", "INTEGER"),
         ("duration_months", "INTEGER NOT NULL DEFAULT 1"),
+        ("cost_price", "INTEGER NOT NULL DEFAULT 0"),
         ("discount_code", "TEXT"),
         ("discount_amount", "INTEGER NOT NULL DEFAULT 0"),
         ("pay_method", "TEXT NOT NULL DEFAULT 'card'"),
@@ -509,6 +514,7 @@ class AdminFlow(StatesGroup):
     waiting_reject_reason = State()
     waiting_add_pkg = State()
     waiting_edit_pkg = State()
+    waiting_edit_pkg_cost = State()
     waiting_discount_create = State()
     waiting_discount_edit = State()
     waiting_ref_percent = State()
@@ -558,7 +564,7 @@ def calc_discount(code_raw, amount):
     return d_code, disc, f"کد تخفیف {d_code} اعمال شد ({disc:,} تومان تخفیف)."
 
 
-def build_stats_report(period: str = "day") -> tuple[str, dict]:
+def build_stats_report(period: str = "day", include_profit: bool = False) -> tuple[str, dict]:
     now = datetime.now(timezone.utc)
     period_map = {
         "day": ("روزانه (۲۴ ساعت اخیر)", now - timedelta(days=1)),
@@ -598,6 +604,11 @@ def build_stats_report(period: str = "day") -> tuple[str, dict]:
             "SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status='delivered' AND created_at >= ?",
             (start_iso,),
         ).fetchone()[0]
+        cost_total = c.execute(
+            "SELECT COALESCE(SUM(cost_price), 0) FROM orders WHERE status='delivered' AND created_at >= ?",
+            (start_iso,),
+        ).fetchone()[0]
+        profit_total = rev - cost_total
         tot_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
 
     info = {
@@ -609,19 +620,28 @@ def build_stats_report(period: str = "day") -> tuple[str, dict]:
         "ord_cnt": ord_cnt,
         "del_cnt": del_cnt,
         "rev": rev,
+        "cost_total": cost_total,
+        "profit_total": profit_total,
         "tot_bal": tot_bal,
     }
 
-    text = (
-        f"📊 <b>گزارش فروش و آمار — {period_label}</b>\n"
-        f"🕒 مبدا محاسبه: <code>{info['since']}</code>\n\n"
-        f"• کاربران جدید در بازه: <b>{new_users:,}</b> (کل: {total_users:,})\n"
-        f"• سفارش‌های ثبت‌شده در بازه: <b>{ord_cnt:,}</b>\n"
-        f"• سفارش‌های تحویل‌شده: <b>{del_cnt:,}</b>\n"
-        f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>\n"
-        f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>"
-    )
-    return text, info
+    lines = [
+        f"📊 <b>گزارش فروش و آمار — {period_label}</b>",
+        f"🕒 مبدا محاسبه: <code>{info['since']}</code>",
+        "",
+        f"• کاربران جدید در بازه: <b>{new_users:,}</b> (کل: {total_users:,})",
+        f"• سفارش‌های ثبت‌شده در بازه: <b>{ord_cnt:,}</b>",
+        f"• سفارش‌های تحویل‌شده: <b>{del_cnt:,}</b>",
+        f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>",
+    ]
+    if include_profit:
+        lines += [
+            f"• مجموع قیمت خرید (بیس): <b>{cost_total:,} تومان</b>",
+            f"• <b>سود خالص: {profit_total:,} تومان</b>",
+        ]
+    lines.append(f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>")
+
+    return "\n".join(lines), info
 
 
 def build_stats_kb(period: str):
@@ -811,10 +831,10 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
     pid = int(raw_id)
     with db() as c:
         pkg = c.execute(
-            "SELECT id, volume, price, duration_months, is_active FROM packages WHERE id=?",
+            "SELECT id, volume, price, cost_price, duration_months, is_active FROM packages WHERE id=?",
             (pid,),
         ).fetchone()
-    if not pkg or pkg[4] != 1:
+    if not pkg or pkg[5] != 1:
         await call.answer("این سرویس دیگر موجود نیست.", show_alert=True)
         return
 
@@ -822,7 +842,8 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
         pkg_id=pkg[0],
         volume=pkg[1],
         orig_amount=pkg[2],
-        duration_months=pkg[3],
+        cost_price=int(pkg[3] or 0),
+        duration_months=pkg[4],
         final_amount=pkg[2],
         discount_code=None,
         discount_amount=0,
@@ -891,6 +912,7 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         return
 
     final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
+    cost_price = int(data.get("cost_price", 0))
     user = call.from_user
     ensure_user(user)
 
@@ -908,9 +930,9 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
         with db() as c:
             cur = c.execute(
-                """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount,
+                """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount, cost_price,
                                    discount_code, discount_amount, pay_method, status, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
                 (
                     user.id,
                     user.username or "",
@@ -919,6 +941,7 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
                     data["volume"],
                     data.get("duration_months", 1),
                     final,
+                    cost_price,
                     data.get("discount_code"),
                     data.get("discount_amount", 0),
                     "wallet",
@@ -987,14 +1010,15 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
         return
     data = await state.get_data()
     final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
+    cost_price = int(data.get("cost_price", 0))
     user = message.from_user
     file_id = message.photo[-1].file_id
 
     with db() as c:
         cur = c.execute(
-            """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount,
+            """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount, cost_price,
                                discount_code, discount_amount, pay_method, receipt_file_id, status, created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
             (
                 user.id,
                 user.username or "",
@@ -1003,6 +1027,7 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
                 data["volume"],
                 data.get("duration_months", 1),
                 final,
+                cost_price,
                 data.get("discount_code"),
                 data.get("discount_amount", 0),
                 "card",
@@ -1240,23 +1265,36 @@ async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot
 
 # ------------------ پنل مدیریت و دسترسی‌ها ------------------ #
 
-async def render_admin_packages(message: Message, edit: bool = True):
+async def render_admin_packages(message: Message, viewer_id: int, edit: bool = True):
+    show_cost = is_super_admin(viewer_id)
     with db() as c:
         pkgs = c.execute(
-            "SELECT id, volume, price, duration_months, is_active FROM packages ORDER BY duration_months ASC, volume ASC"
+            "SELECT id, volume, price, cost_price, duration_months, is_active FROM packages ORDER BY duration_months ASC, volume ASC"
         ).fetchall()
     lines = ["🛍 <b>مدیریت سرویس‌ها و تعرفه‌ها</b>\n"]
     kb_rows = []
     if not pkgs:
         lines.append("هنوز سرویسی ثبت نشده است. با دکمه زیر سرویس اضافه کنید.")
-    for pid, vol, price, dur, active in pkgs:
+    for pid, vol, price, cost_price, dur, active in pkgs:
         st = "فعال" if active else "غیرفعال"
         dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
-        lines.append(f"• #{pid} — {vol} گیگ ({dur_label}) | {price:,} تومان ({st})")
-        kb_rows.append([
+        cost_val = int(cost_price or 0)
+        profit_val = price - cost_val
+        base_line = f"• #{pid} — {vol} گیگ ({dur_label}) | فروش: {price:,} ت ({st})"
+        if show_cost:
+            base_line += f"\n  └ بیس (خرید): <code>{cost_val:,}</code> ت | سود: <b>{profit_val:,} ت</b>"
+        lines.append(base_line)
+
+        btn_row = [
             InlineKeyboardButton(text=f"✏️ ویرایش #{pid}", callback_data=f"apkg:edit:{pid}"),
             InlineKeyboardButton(text=f"🗑 حذف #{pid}", callback_data=f"apkg:del:{pid}"),
-        ])
+        ]
+        kb_rows.append(btn_row)
+        if show_cost:
+            kb_rows.append([
+                InlineKeyboardButton(text=f"💵 ثبت/تغییر قیمت بیس #{pid}", callback_data=f"apkg:cost:{pid}")
+            ])
+
     kb_rows.append([InlineKeyboardButton(text="➕ افزودن سرویس جدید", callback_data="apkg:add")])
     kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")])
     kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
@@ -1477,7 +1515,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         if not has_admin_perm(uid_actor, "pkgs"):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
-        await render_admin_packages(call.message, edit=True)
+        await render_admin_packages(call.message, viewer_id=uid_actor, edit=True)
         await call.answer()
         return
 
@@ -1486,12 +1524,20 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
         await state.set_state(AdminFlow.waiting_add_pkg)
-        await call.message.answer(
-            "حجم، قیمت و مدت (<code>1</code> برای یک ماهه یا <code>3</code> برای سه ماهه) را با فاصله وارد کنید:\n"
-            "مثال یک ماهه: <code>30 140000 1</code>\n"
-            "مثال سه ماهه: <code>100 390000 3</code>\n"
-            "یا /cancel بزنید:"
-        )
+        if is_super_admin(uid_actor):
+            await call.message.answer(
+                "حجم، قیمت فروش، مدت (<code>1</code> یا <code>3</code>) و <b>اختیاری قیمت بیس (خرید)</b> را با فاصله وارد کنید:\n"
+                "مثال با بیس: <code>30 140000 1 90000</code>\n"
+                "مثال بدون بیس: <code>30 140000 1</code>\n"
+                "یا /cancel بزنید:"
+            )
+        else:
+            await call.message.answer(
+                "حجم، قیمت و مدت (<code>1</code> برای یک ماهه یا <code>3</code> برای سه ماهه) را با فاصله وارد کنید:\n"
+                "مثال یک ماهه: <code>30 140000 1</code>\n"
+                "مثال سه ماهه: <code>100 390000 3</code>\n"
+                "یا /cancel بزنید:"
+            )
         await call.answer()
         return
 
@@ -1502,9 +1548,28 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         pid = int(data.split(":")[2])
         await state.update_data(edit_pkg_id=pid)
         await state.set_state(AdminFlow.waiting_edit_pkg)
+        if is_super_admin(uid_actor):
+            await call.message.answer(
+                f"حجم جدید، قیمت فروش جدید، مدت (<code>1</code> یا <code>3</code>) و اختیاری <b>قیمت بیس جدید</b> سرویس #{pid} را با فاصله وارد کنید:\n"
+                f"مثال: <code>50 230000 1 150000</code> یا /cancel بزنید:"
+            )
+        else:
+            await call.message.answer(
+                f"حجم جدید، قیمت جدید و مدت (<code>1</code> یا <code>3</code>) سرویس #{pid} را با فاصله وارد کنید:\n"
+                f"مثال: <code>50 230000 1</code> یا /cancel بزنید:"
+            )
+        await call.answer()
+        return
+
+    if data.startswith("apkg:cost:"):
+        if not is_super_admin(uid_actor):
+            await call.answer("ثبت قیمت بیس و مشاهده سود فقط مخصوص مدیر اصلی است.", show_alert=True)
+            return
+        pid = int(data.split(":")[2])
+        await state.update_data(edit_pkg_cost_id=pid)
+        await state.set_state(AdminFlow.waiting_edit_pkg_cost)
         await call.message.answer(
-            f"حجم جدید، قیمت جدید و مدت (<code>1</code> یا <code>3</code>) سرویس #{pid} را با فاصله وارد کنید:\n"
-            f"مثال: <code>50 230000 1</code> یا /cancel بزنید:"
+            f"💵 قیمت بیس (قیمت خرید برای خودتان) سرویس #{pid} را به تومان وارد کنید (مثال: <code>90000</code>) یا /cancel بزنید:"
         )
         await call.answer()
         return
@@ -1517,7 +1582,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         with db() as c:
             c.execute("DELETE FROM packages WHERE id=?", (pid,))
             c.commit()
-        await render_admin_packages(call.message, edit=True)
+        await render_admin_packages(call.message, viewer_id=uid_actor, edit=True)
         await call.answer("سرویس حذف شد.")
         return
 
@@ -1782,7 +1847,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
         period = data.split(":")[2]
-        text, _ = build_stats_report(period)
+        text, _ = build_stats_report(period, include_profit=is_super_admin(uid_actor))
         await call.message.edit_text(text, reply_markup=build_stats_kb(period))
         await call.answer()
         return
@@ -1792,19 +1857,26 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
         period = data.split(":")[2]
-        _, info = build_stats_report(period)
+        show_profit = is_super_admin(uid_actor)
+        _, info = build_stats_report(period, include_profit=show_profit)
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        content = (
-            f"گزارش فروش و آمار ({info['period_label']})\n"
-            f"زمان ثبت گزارش: {now_str}\n"
-            f"مبدا محاسبه: {info['since']}\n"
-            f"کاربران جدید در بازه: {info['new_users']}\n"
-            f"کل کاربران: {info['total_users']}\n"
-            f"تعداد سفارش‌ها در بازه: {info['ord_cnt']}\n"
-            f"سفارش‌های تحویل‌شده: {info['del_cnt']}\n"
-            f"مجموع فروش تحویل‌شده: {info['rev']} تومان\n"
-            f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان\n"
-        )
+        content_lines = [
+            f"گزارش فروش و آمار ({info['period_label']})",
+            f"زمان ثبت گزارش: {now_str}",
+            f"مبدا محاسبه: {info['since']}",
+            f"کاربران جدید در بازه: {info['new_users']}",
+            f"کل کاربران: {info['total_users']}",
+            f"تعداد سفارش‌ها در بازه: {info['ord_cnt']}",
+            f"سفارش‌های تحویل‌شده: {info['del_cnt']}",
+            f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
+        ]
+        if show_profit:
+            content_lines += [
+                f"مجموع قیمت خرید (بیس): {info['cost_total']} تومان",
+                f"سود خالص: {info['profit_total']} تومان",
+            ]
+        content_lines.append(f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان")
+        content = "\n".join(content_lines) + "\n"
         fname = f"sales_report_{period}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.txt"
         await call.message.answer_document(
             BufferedInputFile(content.encode("utf-8"), filename=fname),
@@ -1836,26 +1908,33 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         if not has_admin_perm(uid_actor, "stats"):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
-        _, info = build_stats_report("month")
+        show_profit = is_super_admin(uid_actor)
+        _, info = build_stats_report("month", include_profit=show_profit)
         now = datetime.now(timezone.utc)
-        content = (
-            f"بکاپ آمار پیش از صفر شدن\n"
-            f"زمان صفر شدن: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}\n"
-            f"مبدا قبلی: {info['since']}\n"
-            f"کاربران جدید ثبت‌شده از مبدا: {info['new_users']}\n"
-            f"کل کاربران: {info['total_users']}\n"
-            f"کل سفارش‌ها از مبدا: {info['ord_cnt']}\n"
-            f"سفارش‌های تحویل‌شده: {info['del_cnt']}\n"
-            f"مجموع فروش تحویل‌شده: {info['rev']} تومان\n"
-            f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان\n"
-        )
+        content_lines = [
+            "بکاپ آمار پیش از صفر شدن",
+            f"زمان صفر شدن: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+            f"مبدا قبلی: {info['since']}",
+            f"کاربران جدید ثبت‌شده از مبدا: {info['new_users']}",
+            f"کل کاربران: {info['total_users']}",
+            f"کل سفارش‌ها از مبدا: {info['ord_cnt']}",
+            f"سفارش‌های تحویل‌شده: {info['del_cnt']}",
+            f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
+        ]
+        if show_profit:
+            content_lines += [
+                f"مجموع قیمت خرید (بیس): {info['cost_total']} تومان",
+                f"سود خالص: {info['profit_total']} تومان",
+            ]
+        content_lines.append(f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان")
+        content = "\n".join(content_lines) + "\n"
         fname = f"stats_backup_before_reset_{now.strftime('%Y%m%d_%H%M')}.txt"
         await call.message.answer_document(
             BufferedInputFile(content.encode("utf-8"), filename=fname),
             caption="💾 بکاپ آمار پیش از صفر شدن",
         )
         set_setting("stats_reset_at", now.isoformat())
-        text, _ = build_stats_report("day")
+        text, _ = build_stats_report("day", include_profit=show_profit)
         await call.message.answer(f"🔄 آمار با موفقیت صفر شد.\n\n{text}", reply_markup=build_stats_kb("day"))
         await call.answer("آمار صفر شد.")
         return
@@ -2161,14 +2240,15 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
             await message.answer("این دسترسی برای شما فعال نیست.")
             return
         parts = txt.split()
-        if len(parts) not in {2, 3} or not parts[0].isdigit() or not parts[1].isdigit():
-            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3)</code> (مثال: <code>30 140000 1</code>)")
+        if len(parts) not in {2, 3, 4} or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3) [قیمت_بیس]</code>\nمثال: <code>30 140000 1 90000</code>")
             return
-        dur = int(parts[2]) if len(parts) == 3 and parts[2] in {"1", "3"} else 1
+        dur = int(parts[2]) if len(parts) >= 3 and parts[2] in {"1", "3"} else 1
+        cost_val = int(parts[3]) if (len(parts) == 4 and is_super_admin(uid_actor) and parts[3].isdigit()) else 0
         with db() as c:
             c.execute(
-                "INSERT INTO packages(volume, price, duration_months, is_active) VALUES(?, ?, ?, 1)",
-                (int(parts[0]), int(parts[1]), dur),
+                "INSERT INTO packages(volume, price, cost_price, duration_months, is_active) VALUES(?, ?, ?, ?, 1)",
+                (int(parts[0]), int(parts[1]), cost_val, dur),
             )
             c.commit()
         await state.clear()
@@ -2181,19 +2261,52 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
             await message.answer("این دسترسی برای شما فعال نیست.")
             return
         parts = txt.split()
-        if len(parts) not in {2, 3} or not parts[0].isdigit() or not parts[1].isdigit():
-            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3)</code>")
+        if len(parts) not in {2, 3, 4} or not parts[0].isdigit() or not parts[1].isdigit():
+            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3) [قیمت_بیس]</code>")
             return
-        dur = int(parts[2]) if len(parts) == 3 and parts[2] in {"1", "3"} else 1
+        dur = int(parts[2]) if len(parts) >= 3 and parts[2] in {"1", "3"} else 1
         pid = (await state.get_data())["edit_pkg_id"]
         with db() as c:
-            c.execute(
-                "UPDATE packages SET volume=?, price=?, duration_months=? WHERE id=?",
-                (int(parts[0]), int(parts[1]), dur, pid),
-            )
+            if len(parts) == 4 and is_super_admin(uid_actor) and parts[3].isdigit():
+                c.execute(
+                    "UPDATE packages SET volume=?, price=?, cost_price=?, duration_months=? WHERE id=?",
+                    (int(parts[0]), int(parts[1]), int(parts[3]), dur, pid),
+                )
+            else:
+                c.execute(
+                    "UPDATE packages SET volume=?, price=?, duration_months=? WHERE id=?",
+                    (int(parts[0]), int(parts[1]), dur, pid),
+                )
             c.commit()
         await state.clear()
         await message.answer(f"✅ سرویس #{pid} ویرایش شد.", reply_markup=back_to_admin_kb())
+        return
+
+    if cur_state == AdminFlow.waiting_edit_pkg_cost.state:
+        if not is_super_admin(uid_actor):
+            await state.clear()
+            await message.answer("این دسترسی فقط مخصوص مدیر اصلی است.")
+            return
+        clean = txt.replace(",", "").strip()
+        if not clean.isdigit():
+            await message.answer("لطفاً قیمت بیس را به صورت عدد (تومان) وارد کنید:")
+            return
+        pid = (await state.get_data())["edit_pkg_cost_id"]
+        cost_val = int(clean)
+        with db() as c:
+            c.execute("UPDATE packages SET cost_price=? WHERE id=?", (cost_val, pid))
+            row = c.execute("SELECT price FROM packages WHERE id=?", (pid,)).fetchone()
+            c.commit()
+        await state.clear()
+        if row:
+            profit_val = row[0] - cost_val
+            await message.answer(
+                f"✅ قیمت بیس سرویس #{pid} روی <code>{cost_val:,}</code> تومان ذخیره شد.\n"
+                f"سود این سرویس در هر فروش (بدون تخفیف): <b>{profit_val:,} تومان</b>",
+                reply_markup=back_to_admin_kb(),
+            )
+        else:
+            await message.answer("✅ قیمت بیس ذخیره شد.", reply_markup=back_to_admin_kb())
         return
 
     if cur_state == AdminFlow.waiting_discount_create.state:
@@ -2407,6 +2520,7 @@ async def main():
             AdminFlow.waiting_reject_reason,
             AdminFlow.waiting_add_pkg,
             AdminFlow.waiting_edit_pkg,
+            AdminFlow.waiting_edit_pkg_cost,
             AdminFlow.waiting_discount_create,
             AdminFlow.waiting_discount_edit,
             AdminFlow.waiting_ref_percent,
