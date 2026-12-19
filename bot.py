@@ -23,6 +23,18 @@ TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ENV_ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 DB_PATH = os.getenv("DB_PATH", "bot_data.sqlite3")
 
+DEFAULT_PACKAGES = [
+    (5, 30, 140_000, 60_000, 1, 1),
+    (6, 50, 230_000, 100_000, 1, 1),
+    (7, 80, 310_000, 120_000, 1, 1),
+    (8, 100, 350_000, 140_000, 1, 1),
+    (9, 300, 930_000, 315_000, 1, 1),
+    (1, 100, 390_000, 190_000, 3, 1),
+    (2, 200, 650_000, 270_000, 3, 1),
+    (3, 300, 1_200_000, 360_000, 3, 1),
+    (4, 900, 2_350_000, 990_000, 3, 1),
+]
+
 ADMIN_PERMISSIONS = {
     "orders": "مدیریت سفارش‌ها و ارسال لینک",
     "pkgs": "مدیریت سرویس‌ها و تعرفه‌ها",
@@ -137,6 +149,17 @@ STATUS_LABELS = {
 }
 
 
+def seed_default_packages(conn: sqlite3.Connection) -> None:
+    count = conn.execute("SELECT COUNT(*) FROM packages").fetchone()[0]
+    if count > 0:
+        return
+    for pid, vol, price, cost_price, dur, active in DEFAULT_PACKAGES:
+        conn.execute(
+            "INSERT OR IGNORE INTO packages(id, volume, price, cost_price, duration_months, is_active) VALUES(?,?,?,?,?,?)",
+            (pid, vol, price, cost_price, dur, active),
+        )
+
+
 def db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""CREATE TABLE IF NOT EXISTS settings (
@@ -178,6 +201,7 @@ def db():
                         receipt_file_id TEXT,
                         status TEXT NOT NULL DEFAULT 'pending',
                         connection_link TEXT,
+                        delivery_photo_file_id TEXT,
                         reject_reason TEXT,
                         created_at TEXT NOT NULL,
                         last_reminded_at TEXT
@@ -222,6 +246,7 @@ def db():
         ("discount_code", "TEXT"),
         ("discount_amount", "INTEGER NOT NULL DEFAULT 0"),
         ("pay_method", "TEXT NOT NULL DEFAULT 'card'"),
+        ("delivery_photo_file_id", "TEXT"),
         ("reject_reason", "TEXT"),
         ("last_reminded_at", "TEXT"),
     ]:
@@ -236,6 +261,8 @@ def db():
     ]:
         if col not in user_cols:
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
+
+    seed_default_packages(conn)
 
     for k, v in DEFAULT_FEATURES.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
@@ -559,6 +586,7 @@ class AdminFlow(StatesGroup):
     waiting_ref_percent = State()
     waiting_user_lookup = State()
     waiting_user_bal_delta = State()
+    waiting_direct_media = State()
     waiting_broadcast = State()
     waiting_custom_text = State()
     waiting_add_admin = State()
@@ -573,14 +601,14 @@ def back_to_admin_kb():
 
 def admin_order_kb(order_id, status="pending"):
     if status in {"delivered", "rejected"}:
-        label = "🔗 ارسال مجدد لینک" if status == "delivered" else "🔗 ارسال لینک اتصال"
+        label = "🔗 ارسال مجدد لینک/عکس" if status == "delivered" else "🔗 ارسال لینک/عکس"
         return InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"link:{order_id}")]]
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🔗 ارسال لینک اتصال", callback_data=f"link:{order_id}"),
+                InlineKeyboardButton(text="🔗 ارسال لینک / عکس", callback_data=f"link:{order_id}"),
                 InlineKeyboardButton(text="❌ رد سفارش", callback_data=f"reject:{order_id}"),
             ]
         ]
@@ -649,6 +677,22 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
             (start_iso,),
         ).fetchone()[0]
         profit_total = rev - cost_total
+
+        renew_ord_cnt, renew_del_cnt, renew_rev = c.execute(
+            """SELECT COUNT(*),
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), 0),
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN amount ELSE 0 END), 0)
+               FROM orders WHERE order_type='renew' AND created_at >= ?""",
+            (start_iso,),
+        ).fetchone()
+        buy_ord_cnt, buy_del_cnt, buy_rev = c.execute(
+            """SELECT COUNT(*),
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), 0),
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN amount ELSE 0 END), 0)
+               FROM orders WHERE order_type!='renew' AND created_at >= ?""",
+            (start_iso,),
+        ).fetchone()
+
         tot_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
 
     info = {
@@ -660,6 +704,12 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
         "ord_cnt": ord_cnt,
         "del_cnt": del_cnt,
         "rev": rev,
+        "renew_ord_cnt": renew_ord_cnt,
+        "renew_del_cnt": renew_del_cnt,
+        "renew_rev": renew_rev,
+        "buy_ord_cnt": buy_ord_cnt,
+        "buy_del_cnt": buy_del_cnt,
+        "buy_rev": buy_rev,
         "cost_total": cost_total,
         "profit_total": profit_total,
         "tot_bal": tot_bal,
@@ -670,12 +720,16 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
         f"🕒 مبدا محاسبه: <code>{info['since']}</code>",
         "",
         f"• کاربران جدید در بازه: <b>{new_users:,}</b> (کل: {total_users:,})",
-        f"• سفارش‌های ثبت‌شده در بازه: <b>{ord_cnt:,}</b>",
-        f"• سفارش‌های تحویل‌شده: <b>{del_cnt:,}</b>",
+        f"• کل سفارش‌های ثبت‌شده: <b>{ord_cnt:,}</b> (تحویل‌شده: <b>{del_cnt:,}</b>)",
         f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>",
+        "",
+        "<b>تفکیک نوع سفارش:</b>",
+        f"• 🔄 تمدید اکانت: <b>{renew_del_cnt:,}</b> تحویل‌شده از {renew_ord_cnt:,} ثبت | فروش: <b>{renew_rev:,} تومان</b>",
+        f"• 🛒 خرید جدید: <b>{buy_del_cnt:,}</b> تحویل‌شده از {buy_ord_cnt:,} ثبت | فروش: <b>{buy_rev:,} تومان</b>",
     ]
     if include_profit:
         lines += [
+            "",
             f"• مجموع قیمت خرید (بیس): <b>{cost_total:,} تومان</b>",
             f"• <b>سود خالص: {profit_total:,} تومان</b>",
         ]
@@ -1176,7 +1230,7 @@ async def notify_admins_order(bot: Bot, user, order_id, order_type, renew_userna
         f"مبلغ: {amount:,} تومان\n"
         f"روش پرداخت: {pay_label}\n"
         f"وضعیت: {STATUS_LABELS['pending']}\n\n"
-        "برای تحویل سرویس یا تایید تمدید، روی «🔗 ارسال لینک اتصال» بزنید."
+        "برای تحویل سرویس یا تایید تمدید، روی «🔗 ارسال لینک / عکس» بزنید."
     )
     for aid in get_order_handler_admin_ids():
         try:
@@ -1706,7 +1760,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         if is_super_admin(uid_actor):
             await call.message.answer(
                 "حجم، قیمت فروش، مدت (<code>1</code> یا <code>3</code>) و <b>اختیاری قیمت بیس (خرید)</b> را با فاصله وارد کنید:\n"
-                "مثال با بیس: <code>30 140000 1 90000</code>\n"
+                "مثال با بیس: <code>30 140000 1 60000</code>\n"
                 "مثال بدون بیس: <code>30 140000 1</code>\n"
                 "یا /cancel بزنید:"
             )
@@ -1730,7 +1784,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         if is_super_admin(uid_actor):
             await call.message.answer(
                 f"حجم جدید، قیمت فروش جدید، مدت (<code>1</code> یا <code>3</code>) و اختیاری <b>قیمت بیس جدید</b> سرویس #{pid} را با فاصله وارد کنید:\n"
-                f"مثال: <code>50 230000 1 150000</code> یا /cancel بزنید:"
+                f"مثال: <code>50 230000 1 100000</code> یا /cancel بزنید:"
             )
         else:
             await call.message.answer(
@@ -1748,7 +1802,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await state.update_data(edit_pkg_cost_id=pid)
         await state.set_state(AdminFlow.waiting_edit_pkg_cost)
         await call.message.answer(
-            f"💵 قیمت بیس (قیمت خرید برای خودتان) سرویس #{pid} را به تومان وارد کنید (مثال: <code>90000</code>) یا /cancel بزنید:"
+            f"💵 قیمت بیس (قیمت خرید برای خودتان) سرویس #{pid} را به تومان وارد کنید (مثال: <code>60000</code>) یا /cancel بزنید:"
         )
         await call.answer()
         return
@@ -1864,13 +1918,21 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             return
         order_id = int(data.split(":")[1])
         with db() as c:
-            row = c.execute("SELECT user_id FROM orders WHERE id=?", (order_id,)).fetchone()
+            row = c.execute("SELECT user_id, order_type, renew_username FROM orders WHERE id=?", (order_id,)).fetchone()
         if not row:
             await call.message.answer("سفارش یافت نشد.")
         else:
             await state.update_data(order_id=order_id, customer_id=row[0])
             await state.set_state(AdminFlow.waiting_link)
-            await call.message.answer(f"لینک اتصال یا متن تایید تمدید سفارش #{order_id} را ارسال کنید یا /cancel بزنید:")
+            hint = (
+                f"تمدید اکانت <code>{row[2] or '-'}</code>"
+                if row[1] == "renew"
+                else "فروش سرویس"
+            )
+            await call.message.answer(
+                f"لینک اتصال یا متن تایید سفارش #{order_id} ({hint}) را ارسال کنید.\n"
+                "می‌توانید <b>یک عکس با کپشن لینک اتصال</b> هم بفرستید (یا /cancel بزنید):"
+            )
         await call.answer()
         return
 
@@ -1931,6 +1993,19 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await state.set_state(AdminFlow.waiting_user_bal_delta)
         await call.message.answer(
             f"مقدار تغییر موجودی برای کاربر <code>{uid}</code> را به تومان وارد کنید (مثلاً <code>50000</code> یا <code>-20000</code>):"
+        )
+        await call.answer()
+        return
+
+    if data.startswith("usr:msg:"):
+        if not has_admin_perm(uid_actor, "users") and not has_admin_perm(uid_actor, "broadcast"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        uid = int(data.split(":")[2])
+        await state.update_data(direct_target_uid=uid)
+        await state.set_state(AdminFlow.waiting_direct_media)
+        await call.message.answer(
+            f"✉️ پیام، عکس، ویدئو، فایل یا ویس خود را برای ارسال مستقیم به کاربر <code>{uid}</code> بفرستید (یا /cancel بزنید):"
         )
         await call.answer()
         return
@@ -2042,6 +2117,8 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             f"تعداد سفارش‌ها در بازه: {info['ord_cnt']}",
             f"سفارش‌های تحویل‌شده: {info['del_cnt']}",
             f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
+            f"تمدید اکانت: {info['renew_del_cnt']} تحویل‌شده از {info['renew_ord_cnt']} ثبت | فروش: {info['renew_rev']} تومان",
+            f"خرید جدید: {info['buy_del_cnt']} تحویل‌شده از {info['buy_ord_cnt']} ثبت | فروش: {info['buy_rev']} تومان",
         ]
         if show_profit:
             content_lines += [
@@ -2093,6 +2170,8 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             f"کل سفارش‌ها از مبدا: {info['ord_cnt']}",
             f"سفارش‌های تحویل‌شده: {info['del_cnt']}",
             f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
+            f"تمدید اکانت: {info['renew_del_cnt']} تحویل‌شده از {info['renew_ord_cnt']} ثبت | فروش: {info['renew_rev']} تومان",
+            f"خرید جدید: {info['buy_del_cnt']} تحویل‌شده از {info['buy_ord_cnt']} ثبت | فروش: {info['buy_rev']} تومان",
         ]
         if show_profit:
             content_lines += [
@@ -2117,7 +2196,9 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
         await state.set_state(AdminFlow.waiting_broadcast)
-        await call.message.answer("متن پیام همگانی را ارسال کنید تا برای کاربران فرستاده شود یا /cancel بزنید:")
+        await call.message.answer(
+            "📢 متن، عکس، ویدئو، فایل یا هر رسانه همراه با کپشن را ارسال کنید تا برای کاربران فرستاده شود (یا /cancel بزنید):"
+        )
         await call.answer()
         return
 
@@ -2318,6 +2399,7 @@ async def show_user_card(message: Message, uid: int):
         inline_keyboard=[
             [InlineKeyboardButton(text=f"🔄 تغییر وضعیت مسدودی ({st_block})", callback_data=f"usr:block:{uid}")],
             [InlineKeyboardButton(text="💰 شارژ / کسر موجودی", callback_data=f"usr:bal:{uid}")],
+            [InlineKeyboardButton(text="✉️ ارسال پیام / رسانه", callback_data=f"usr:msg:{uid}")],
             [InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")],
         ]
     )
@@ -2329,6 +2411,128 @@ async def show_user_card(message: Message, uid: int):
         f"موجودی کیف پول: <b>{bal:,} تومان</b>\n"
         f"وضعیت حساب: <b>{st_block}</b>",
         reply_markup=kb,
+    )
+
+
+async def admin_delivery_handler(message: Message, state: FSMContext, bot: Bot):
+    uid_actor = message.from_user.id
+    if not is_admin(uid_actor):
+        return
+    if not has_admin_perm(uid_actor, "orders"):
+        await state.clear()
+        await message.answer("این دسترسی برای شما فعال نیست.")
+        return
+
+    data = await state.get_data()
+    oid, cid = data["order_id"], data["customer_id"]
+    photo_id = message.photo[-1].file_id if message.photo else None
+    raw_caption = (message.caption if message.photo else message.text) or ""
+    txt = "" if raw_caption.strip() == "/skip" else raw_caption.strip()
+
+    if not photo_id and not txt:
+        await message.answer("لطفاً لینک اتصال، متن تایید یا یک عکس همراه با کپشن ارسال کنید (یا /cancel بزنید):")
+        return
+
+    try:
+        with db() as c:
+            ord_row = c.execute(
+                "SELECT user_id, amount, status, order_type, renew_username FROM orders WHERE id=?",
+                (oid,),
+            ).fetchone()
+
+        if ord_row and ord_row[3] == "renew":
+            header = f"✅ تمدید اکانت <code>{ord_row[4] or '-'}</code> (سفارش <b>#{oid}</b>) تایید شد."
+            user_msg = f"{header}\n\n🔗 جزئیات/لینک:\n<code>{txt}</code>" if txt else header
+        else:
+            header = f"✅ سفارش <b>#{oid}</b> تایید و تحویل شد."
+            user_msg = f"{header}\n\n🔗 لینک اتصال:\n<code>{txt}</code>" if txt else header
+
+        if photo_id:
+            await bot.send_photo(cid, photo_id, caption=user_msg)
+        else:
+            await bot.send_message(cid, user_msg)
+
+        with db() as c:
+            c.execute(
+                """UPDATE orders
+                   SET status='delivered', connection_link=?, delivery_photo_file_id=?, reject_reason=NULL, last_reminded_at=NULL
+                   WHERE id=?""",
+                (txt or None, photo_id, oid),
+            )
+            c.commit()
+
+        if ord_row and ord_row[2] != "delivered" and feature_enabled("feat_referral"):
+            pct = int(get_setting("referral_percent", "10") or "10")
+            bonus = int(ord_row[1] * pct / 100)
+            if bonus > 0:
+                with db() as c:
+                    ref_row = c.execute("SELECT referrer_id FROM users WHERE user_id=?", (ord_row[0],)).fetchone()
+                if ref_row and ref_row[0]:
+                    add_balance(ref_row[0], bonus, "referral", f"پورسانت زیرمجموعه سفارش #{oid}")
+
+        await message.answer(
+            f"✅ تحویل سفارش #{oid} {'با عکس و لینک ' if photo_id else ''}ارسال شد.",
+            reply_markup=back_to_admin_kb(),
+        )
+        await state.clear()
+    except Exception as e:
+        await message.answer(f"خطا در ارسال لینک/رسانه: {e}")
+
+
+async def admin_direct_media_handler(message: Message, state: FSMContext, bot: Bot):
+    uid_actor = message.from_user.id
+    if not is_admin(uid_actor):
+        return
+    if not has_admin_perm(uid_actor, "users") and not has_admin_perm(uid_actor, "broadcast"):
+        await state.clear()
+        await message.answer("این دسترسی برای شما فعال نیست.")
+        return
+
+    target_uid = (await state.get_data())["direct_target_uid"]
+    try:
+        await bot.copy_message(
+            chat_id=target_uid,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+        await state.clear()
+        await message.answer(
+            f"✅ پیام/رسانه با موفقیت برای کاربر <code>{target_uid}</code> ارسال شد.",
+            reply_markup=back_to_admin_kb(),
+        )
+    except Exception as e:
+        await message.answer(f"خطا در ارسال پیام به کاربر: {e}")
+
+
+async def admin_broadcast_handler(message: Message, state: FSMContext, bot: Bot):
+    uid_actor = message.from_user.id
+    if not is_admin(uid_actor):
+        return
+    if not has_admin_perm(uid_actor, "broadcast"):
+        await state.clear()
+        await message.answer("این دسترسی برای شما فعال نیست.")
+        return
+
+    await state.clear()
+    with db() as c:
+        uids = [r[0] for r in c.execute("SELECT user_id FROM users WHERE is_blocked=0").fetchall()]
+
+    sent = 0
+    failed = 0
+    for uid in uids:
+        try:
+            await bot.copy_message(
+                chat_id=uid,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            sent += 1
+        except Exception:
+            failed += 1
+
+    await message.answer(
+        f"📢 پیام همگانی ارسال شد.\n• موفق: <b>{sent}</b>\n• ناموفق/بلاک: <b>{failed}</b>",
+        reply_markup=back_to_admin_kb(),
     )
 
 
@@ -2356,49 +2560,6 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         set_setting("bank_details", txt)
         await state.clear()
         await message.answer("✅ اطلاعات حساب ذخیره شد.", reply_markup=back_to_admin_kb())
-        return
-
-    if cur_state == AdminFlow.waiting_link.state:
-        if not has_admin_perm(uid_actor, "orders"):
-            await state.clear()
-            await message.answer("این دسترسی برای شما فعال نیست.")
-            return
-        data = await state.get_data()
-        oid, cid = data["order_id"], data["customer_id"]
-        try:
-            with db() as c:
-                ord_row = c.execute(
-                    "SELECT user_id, amount, status, order_type, renew_username FROM orders WHERE id=?",
-                    (oid,),
-                ).fetchone()
-            if ord_row and ord_row[3] == "renew":
-                user_msg = (
-                    f"✅ تمدید اکانت <code>{ord_row[4] or '-'}</code> (سفارش <b>#{oid}</b>) تایید شد.\n\n"
-                    f"🔗 جزئیات/لینک:\n<code>{txt}</code>"
-                )
-            else:
-                user_msg = f"✅ سفارش <b>#{oid}</b> تایید و تحویل شد.\n\n🔗 لینک اتصال:\n<code>{txt}</code>"
-            await bot.send_message(cid, user_msg)
-            with db() as c:
-                c.execute(
-                    "UPDATE orders SET status='delivered', connection_link=?, reject_reason=NULL, last_reminded_at=NULL WHERE id=?",
-                    (txt, oid),
-                )
-                c.commit()
-
-            if ord_row and ord_row[2] != "delivered" and feature_enabled("feat_referral"):
-                pct = int(get_setting("referral_percent", "10") or "10")
-                bonus = int(ord_row[1] * pct / 100)
-                if bonus > 0:
-                    with db() as c:
-                        ref_row = c.execute("SELECT referrer_id FROM users WHERE user_id=?", (ord_row[0],)).fetchone()
-                    if ref_row and ref_row[0]:
-                        add_balance(ref_row[0], bonus, "referral", f"پورسانت زیرمجموعه سفارش #{oid}")
-
-            await message.answer(f"✅ لینک/تایید سفارش #{oid} ارسال شد.", reply_markup=back_to_admin_kb())
-            await state.clear()
-        except Exception as e:
-            await message.answer(f"خطا در ارسال لینک: {e}")
         return
 
     if cur_state == AdminFlow.waiting_reject_reason.state:
@@ -2431,7 +2592,7 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
             return
         parts = txt.split()
         if len(parts) not in {2, 3, 4} or not parts[0].isdigit() or not parts[1].isdigit():
-            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3) [قیمت_بیس]</code>\nمثال: <code>30 140000 1 90000</code>")
+            await message.answer("فرمت صحیح: <code>حجم قیمت مدت(1 یا 3) [قیمت_بیس]</code>\nمثال: <code>30 140000 1 60000</code>")
             return
         dur = int(parts[2]) if len(parts) >= 3 and parts[2] in {"1", "3"} else 1
         cost_val = int(parts[3]) if (len(parts) == 4 and is_super_admin(uid_actor) and parts[3].isdigit()) else 0
@@ -2581,24 +2742,6 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         await message.answer("✅ موجودی کاربر به‌روزرسانی شد.", reply_markup=back_to_admin_kb())
         return
 
-    if cur_state == AdminFlow.waiting_broadcast.state:
-        if not has_admin_perm(uid_actor, "broadcast"):
-            await state.clear()
-            await message.answer("این دسترسی برای شما فعال نیست.")
-            return
-        await state.clear()
-        with db() as c:
-            uids = [r[0] for r in c.execute("SELECT user_id FROM users WHERE is_blocked=0").fetchall()]
-        sent = 0
-        for uid in uids:
-            try:
-                await bot.send_message(uid, txt)
-                sent += 1
-            except Exception:
-                pass
-        await message.answer(f"📢 پیام همگانی برای {sent} کاربر ارسال شد.", reply_markup=back_to_admin_kb())
-        return
-
     if cur_state == AdminFlow.waiting_custom_text.state:
         key = (await state.get_data()).get("edit_text_key")
         if key == "shutdown_message" and not has_admin_perm(uid_actor, "shutdown"):
@@ -2703,11 +2846,14 @@ async def main():
     dp.message.register(wallet_topup_receipt, UserFlow.waiting_topup_receipt)
     dp.message.register(receive_receipt, UserFlow.waiting_receipt)
 
+    dp.message.register(admin_delivery_handler, AdminFlow.waiting_link)
+    dp.message.register(admin_direct_media_handler, AdminFlow.waiting_direct_media)
+    dp.message.register(admin_broadcast_handler, AdminFlow.waiting_broadcast)
+
     dp.message.register(
         admin_text_handler,
         StateFilter(
             AdminFlow.waiting_card,
-            AdminFlow.waiting_link,
             AdminFlow.waiting_reject_reason,
             AdminFlow.waiting_add_pkg,
             AdminFlow.waiting_edit_pkg,
@@ -2717,7 +2863,6 @@ async def main():
             AdminFlow.waiting_ref_percent,
             AdminFlow.waiting_user_lookup,
             AdminFlow.waiting_user_bal_delta,
-            AdminFlow.waiting_broadcast,
             AdminFlow.waiting_custom_text,
             AdminFlow.waiting_add_admin,
             AdminFlow.waiting_renew_search,
