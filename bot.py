@@ -42,6 +42,7 @@ DEFAULT_NEW_ADMIN_PERMS["orders"] = True
 
 DEFAULT_FEATURES = {
     "feat_buy": "1",
+    "feat_renew": "1",
     "feat_wallet": "1",
     "feat_discount": "1",
     "feat_referral": "1",
@@ -50,6 +51,7 @@ DEFAULT_FEATURES = {
 
 FEATURE_LABELS = {
     "feat_buy": "خرید سرویس",
+    "feat_renew": "تمدید اکانت",
     "feat_wallet": "کیف پول",
     "feat_discount": "کد تخفیف",
     "feat_referral": "زیرمجموعه‌گیری",
@@ -58,6 +60,7 @@ FEATURE_LABELS = {
 
 DEFAULT_BUTTONS = {
     "btn_buy": "🛒 خرید سرویس حجمی",
+    "btn_renew": "🔄 تمدید اکانت",
     "btn_wallet": "💰 کیف پول",
     "btn_account": "👤 حساب کاربری",
     "btn_orders": "📋 مدیریت اشتراک‌ها",
@@ -68,6 +71,7 @@ DEFAULT_BUTTONS = {
 
 BUTTON_LABELS = {
     "btn_buy": "کلید اصلی: خرید سرویس حجمی",
+    "btn_renew": "کلید اصلی: تمدید اکانت",
     "btn_wallet": "کلید اصلی: کیف پول",
     "btn_account": "کلید اصلی: حساب کاربری",
     "btn_orders": "کلید اصلی: مدیریت اشتراک‌ها",
@@ -99,6 +103,7 @@ SUB_BUTTON_LABELS = {
 DEFAULT_TEXTS = {
     "txt_start": "به ربات <b>Arnik Vpn</b> خوش آمدید.\n\nاز منوی زیر گزینه موردنظرتان را انتخاب کنید.",
     "txt_duration_prompt": "⏳ مدت‌زمان اشتراک موردنظر خود را انتخاب کنید:",
+    "txt_renew_prompt": "🔄 لطفاً نام کاربری (یوزر) اکانت قدیمی خود را برای تمدید وارد کنید (یا /cancel بزنید):",
     "txt_buy_header": "📦 <b>تعرفه سرویس حجمی</b>\nسرویس موردنظر را انتخاب کنید:",
     "txt_invoice_header": "🧾 <b>پیش‌فاکتور سفارش</b>",
     "txt_wallet_header": "💰 <b>کیف پول شما</b>",
@@ -113,6 +118,7 @@ DEFAULT_TEXTS = {
 TEXT_LABELS = {
     "txt_start": "متن خوش‌آمدگویی (/start)",
     "txt_duration_prompt": "متن انتخاب مدت‌زمان (یک ماهه / سه ماهه)",
+    "txt_renew_prompt": "متن درخواست یوزر برای تمدید اکانت",
     "txt_buy_header": "متن بالای لیست سرویس‌ها",
     "txt_invoice_header": "عنوان پیش‌فاکتور سفارش",
     "txt_wallet_header": "عنوان بخش کیف پول",
@@ -159,6 +165,8 @@ def db():
                         user_id INTEGER NOT NULL,
                         username TEXT,
                         first_name TEXT,
+                        order_type TEXT NOT NULL DEFAULT 'purchase',
+                        renew_username TEXT,
                         package_id INTEGER,
                         volume INTEGER NOT NULL,
                         duration_months INTEGER NOT NULL DEFAULT 1,
@@ -206,6 +214,8 @@ def db():
 
     order_cols = {r[1] for r in conn.execute("PRAGMA table_info(orders)").fetchall()}
     for col, ddl in [
+        ("order_type", "TEXT NOT NULL DEFAULT 'purchase'"),
+        ("renew_username", "TEXT"),
         ("package_id", "INTEGER"),
         ("duration_months", "INTEGER NOT NULL DEFAULT 1"),
         ("cost_price", "INTEGER NOT NULL DEFAULT 0"),
@@ -287,10 +297,10 @@ def build_duration_kb():
 def build_main_kb():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=get_btn("btn_buy")), KeyboardButton(text=get_btn("btn_wallet"))],
-            [KeyboardButton(text=get_btn("btn_account")), KeyboardButton(text=get_btn("btn_orders"))],
-            [KeyboardButton(text=get_btn("btn_referral")), KeyboardButton(text=get_btn("btn_guide"))],
-            [KeyboardButton(text=get_btn("btn_support"))],
+            [KeyboardButton(text=get_btn("btn_buy")), KeyboardButton(text=get_btn("btn_renew"))],
+            [KeyboardButton(text=get_btn("btn_wallet")), KeyboardButton(text=get_btn("btn_account"))],
+            [KeyboardButton(text=get_btn("btn_orders")), KeyboardButton(text=get_btn("btn_referral"))],
+            [KeyboardButton(text=get_btn("btn_guide")), KeyboardButton(text=get_btn("btn_support"))],
         ],
         resize_keyboard=True,
     )
@@ -420,7 +430,7 @@ def build_admin_panel_kb(user_id: int) -> InlineKeyboardMarkup:
     if perms.get("payments"):
         rows.append([InlineKeyboardButton(text="💳 مدیریت پرداخت‌ها و شماره کارت", callback_data="adm:payments")])
     if perms.get("orders"):
-        rows.append([InlineKeyboardButton(text="📦 مدیریت سفارش‌ها و تحویل لینک", callback_data="adm:orders")])
+        rows.append([InlineKeyboardButton(text="📦 مدیریت سفارش‌ها و تحویل لینک", callback_data="adm:orders:all")])
 
     user_row: list[InlineKeyboardButton] = []
     if perms.get("users"):
@@ -448,6 +458,34 @@ def build_admin_panel_kb(user_id: int) -> InlineKeyboardMarkup:
         rows.append([InlineKeyboardButton(text="ℹ️ وضعیت دسترسی‌ها", callback_data="adm:my_perms")])
 
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_orders_filter_kb(mode: str = "all") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=("• همه •" if mode == "all" else "همه"),
+                    callback_data="adm:orders:all",
+                ),
+                InlineKeyboardButton(
+                    text=("• 🔄 تمدید •" if mode == "renew" else "🔄 تمدید"),
+                    callback_data="adm:orders:renew",
+                ),
+                InlineKeyboardButton(
+                    text=("• 🛒 خرید •" if mode == "purchase" else "🛒 خرید"),
+                    callback_data="adm:orders:purchase",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔎 جستجوی تمدید با یوزر",
+                    callback_data="adm:orders:search_renew",
+                )
+            ],
+            [InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")],
+        ]
+    )
 
 
 def ensure_user(user, referrer_id=None):
@@ -502,6 +540,7 @@ def add_balance(user_id, delta, tx_type, description):
 
 
 class UserFlow(StatesGroup):
+    waiting_renew_username = State()
     waiting_discount = State()
     waiting_receipt = State()
     waiting_topup_amount = State()
@@ -523,6 +562,7 @@ class AdminFlow(StatesGroup):
     waiting_broadcast = State()
     waiting_custom_text = State()
     waiting_add_admin = State()
+    waiting_renew_search = State()
 
 
 def back_to_admin_kb():
@@ -670,12 +710,12 @@ async def order_alarm_watcher(bot: Bot):
             now = datetime.now(timezone.utc)
             with db() as c:
                 pending_orders = c.execute(
-                    "SELECT id, user_id, username, first_name, volume, duration_months, amount, created_at, last_reminded_at "
+                    "SELECT id, user_id, username, first_name, order_type, renew_username, volume, duration_months, amount, created_at, last_reminded_at "
                     "FROM orders WHERE status='pending'"
                 ).fetchall()
 
             targets = get_order_handler_admin_ids()
-            for oid, uid, uname, fname, vol, dur, amt, created_str, reminded_str in pending_orders:
+            for oid, uid, uname, fname, otype, r_user, vol, dur, amt, created_str, reminded_str in pending_orders:
                 try:
                     created_dt = datetime.fromisoformat(created_str)
                     if created_dt.tzinfo is None:
@@ -702,8 +742,10 @@ async def order_alarm_watcher(bot: Bot):
                 if should_remind:
                     elapsed_mins = int((now - created_dt).total_seconds() // 60)
                     dur_label = "یک ماهه" if dur == 1 else "سه ماهه"
+                    type_label = f"🔄 تمدید (یوزر: <code>{r_user}</code>)" if otype == "renew" else "🛒 خرید جدید"
                     alarm_text = (
                         f"🚨 <b>آلارم سفارش پاسخ‌داده‌نشده #{oid}</b>\n"
+                        f"نوع: {type_label}\n"
                         f"مدت انتظار: <b>{elapsed_mins} دقیقه</b> است و هنوز تعیین تکلیف نشده!\n"
                         f"کاربر: {fname or '-'} (@{uname or 'ندارد'} | <code>{uid}</code>)\n"
                         f"سرویس: {vol} گیگ ({dur_label}) — {amt:,} تومان"
@@ -761,15 +803,50 @@ async def buy_menu(message: Message, state: FSMContext):
         await message.answer("امکان خرید سرویس در حال حاضر غیرفعال است.")
         return
 
+    await state.update_data(order_type="purchase", renew_username=None)
     prompt = get_setting("txt_duration_prompt", DEFAULT_TEXTS["txt_duration_prompt"])
     await message.answer(prompt, reply_markup=build_duration_kb())
+
+
+async def renew_menu(message: Message, state: FSMContext):
+    if is_blocked(message.from_user.id):
+        return
+    await state.clear()
+    ensure_user(message.from_user)
+    if not feature_enabled("feat_renew"):
+        await message.answer("امکان تمدید اکانت در حال حاضر غیرفعال است.")
+        return
+
+    await state.set_state(UserFlow.waiting_renew_username)
+    prompt = get_setting("txt_renew_prompt", DEFAULT_TEXTS["txt_renew_prompt"])
+    await message.answer(prompt)
+
+
+async def receive_renew_username(message: Message, state: FSMContext):
+    renew_user = (message.text or "").strip()
+    if len(renew_user) < 2 or " " in renew_user:
+        await message.answer("لطفاً نام کاربری (یوزر) اکانت را بدون فاصله و معتبر وارد کنید (یا /cancel بزنید):")
+        return
+
+    await state.update_data(order_type="renew", renew_username=renew_user)
+    await state.set_state(None)
+    prompt = get_setting("txt_duration_prompt", DEFAULT_TEXTS["txt_duration_prompt"])
+    await message.answer(
+        f"✅ یوزر <code>{renew_user}</code> برای تمدید ثبت شد.\n\n{prompt}",
+        reply_markup=build_duration_kb(),
+    )
 
 
 async def choose_duration(call: CallbackQuery, state: FSMContext):
     if is_blocked(call.from_user.id):
         await call.answer("حساب مسدود است.", show_alert=True)
         return
-    if not feature_enabled("feat_buy"):
+    data = await state.get_data()
+    otype = data.get("order_type", "purchase")
+    if otype == "renew" and not feature_enabled("feat_renew"):
+        await call.answer("تمدید اکانت غیرفعال است.", show_alert=True)
+        return
+    if otype != "renew" and not feature_enabled("feat_buy"):
         await call.answer("خرید سرویس غیرفعال است.", show_alert=True)
         return
 
@@ -802,8 +879,13 @@ async def choose_duration(call: CallbackQuery, state: FSMContext):
 
     header = get_setting("txt_buy_header", DEFAULT_TEXTS["txt_buy_header"])
     dur_label = "یک ماهه" if months == 1 else "سه ماهه"
+    mode_line = (
+        f"نوع سفارش: <b>تمدید اکانت</b> (یوزر: <code>{data.get('renew_username', '-')}</code>)"
+        if otype == "renew"
+        else "نوع سفارش: <b>خرید سرویس جدید</b>"
+    )
     await call.message.edit_text(
-        f"{header}\nمدت‌زمان انتخابی: <b>{dur_label}</b>",
+        f"{header}\n{mode_line}\nمدت‌زمان انتخابی: <b>{dur_label}</b>",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
     )
     await call.answer()
@@ -819,7 +901,12 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
     if is_blocked(call.from_user.id):
         await call.answer("حساب مسدود است.", show_alert=True)
         return
-    if not feature_enabled("feat_buy"):
+    data = await state.get_data()
+    otype = data.get("order_type", "purchase")
+    if otype == "renew" and not feature_enabled("feat_renew"):
+        await call.answer("تمدید اکانت غیرفعال است.", show_alert=True)
+        return
+    if otype != "renew" and not feature_enabled("feat_buy"):
         await call.answer("خرید سرویس غیرفعال است.", show_alert=True)
         return
 
@@ -854,6 +941,8 @@ async def choose_package(call: CallbackQuery, state: FSMContext):
 
 async def show_checkout_summary(msg: Message, state: FSMContext, user_id: int | None = None):
     data = await state.get_data()
+    otype = data.get("order_type", "purchase")
+    r_user = data.get("renew_username")
     vol = data["volume"]
     dur = data.get("duration_months", 1)
     dur_label = "یک ماهه" if dur == 1 else "سه ماهه"
@@ -865,8 +954,12 @@ async def show_checkout_summary(msg: Message, state: FSMContext, user_id: int | 
     bal = get_balance(target_uid)
 
     inv_header = get_setting("txt_invoice_header", DEFAULT_TEXTS["txt_invoice_header"])
-    lines = [
-        inv_header,
+    lines = [inv_header]
+    if otype == "renew":
+        lines.append(f"نوع سفارش: <b>تمدید اکانت</b> (یوزر: <code>{r_user or '-'}</code>)")
+    else:
+        lines.append("نوع سفارش: <b>خرید سرویس جدید</b>")
+    lines += [
         f"حجم: {vol} گیگابایت",
         f"مدت‌زمان: {dur_label}",
         f"مبلغ اصلی: {orig:,} تومان",
@@ -913,6 +1006,8 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
     final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
     cost_price = int(data.get("cost_price", 0))
+    otype = data.get("order_type", "purchase")
+    r_user = data.get("renew_username")
     user = call.from_user
     ensure_user(user)
 
@@ -930,13 +1025,15 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
 
         with db() as c:
             cur = c.execute(
-                """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount, cost_price,
+                """INSERT INTO orders(user_id, username, first_name, order_type, renew_username, package_id, volume, duration_months, amount, cost_price,
                                    discount_code, discount_amount, pay_method, status, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
                 (
                     user.id,
                     user.username or "",
                     user.first_name or "",
+                    otype,
+                    r_user,
                     data["pkg_id"],
                     data["volume"],
                     data.get("duration_months", 1),
@@ -958,13 +1055,15 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             f"✅ پرداخت از طریق کیف پول با موفقیت انجام شد و مبلغ <b>{final:,} تومان</b> از شارژ شما کسر گردید.\n"
             f"شماره سفارش: <b>#{order_id}</b>\n"
             f"موجودی باقیمانده کیف پول: <b>{rem_bal:,} تومان</b>\n\n"
-            "لینک اتصال پس از بررسی و تایید مدیر برای شما ارسال می‌شود.",
+            "لینک یا تایید تمدید پس از بررسی مدیر برای شما ارسال می‌شود.",
             reply_markup=build_main_kb(),
         )
         await notify_admins_order(
             bot,
             user,
             order_id,
+            otype,
+            r_user,
             data["volume"],
             data.get("duration_months", 1),
             final,
@@ -1011,18 +1110,22 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
     cost_price = int(data.get("cost_price", 0))
+    otype = data.get("order_type", "purchase")
+    r_user = data.get("renew_username")
     user = message.from_user
     file_id = message.photo[-1].file_id
 
     with db() as c:
         cur = c.execute(
-            """INSERT INTO orders(user_id, username, first_name, package_id, volume, duration_months, amount, cost_price,
+            """INSERT INTO orders(user_id, username, first_name, order_type, renew_username, package_id, volume, duration_months, amount, cost_price,
                                discount_code, discount_amount, pay_method, receipt_file_id, status, created_at)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)""",
             (
                 user.id,
                 user.username or "",
                 user.first_name or "",
+                otype,
+                r_user,
                 data["pkg_id"],
                 data["volume"],
                 data.get("duration_months", 1),
@@ -1040,23 +1143,40 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
 
     await state.clear()
     await message.answer(
-        f"✅ رسید سفارش <b>#{order_id}</b> ثبت شد. پس از بررسی پرداخت، لینک اتصال ارسال می‌شود.",
+        f"✅ رسید سفارش <b>#{order_id}</b> ثبت شد. پس از بررسی پرداخت، نتیجه برای شما ارسال می‌شود.",
         reply_markup=build_main_kb(),
     )
-    await notify_admins_order(bot, user, order_id, data["volume"], data.get("duration_months", 1), final, "کارت‌به‌کارت", file_id)
+    await notify_admins_order(
+        bot,
+        user,
+        order_id,
+        otype,
+        r_user,
+        data["volume"],
+        data.get("duration_months", 1),
+        final,
+        "کارت‌به‌کارت",
+        file_id,
+    )
 
 
-async def notify_admins_order(bot: Bot, user, order_id, volume, duration_months, amount, pay_label, photo_id):
+async def notify_admins_order(bot: Bot, user, order_id, order_type, renew_username, volume, duration_months, amount, pay_label, photo_id):
     dur_label = "یک ماهه" if duration_months == 1 else "سه ماهه"
+    type_line = (
+        f"نوع سفارش: 🔄 <b>تمدید اکانت</b> (یوزر: <code>{renew_username or '-'}</code>)\n"
+        if order_type == "renew"
+        else "نوع سفارش: 🛒 <b>خرید سرویس جدید</b>\n"
+    )
     caption = (
-        f"🛒 <b>سفارش جدید #{order_id}</b>\n"
+        f"📦 <b>سفارش جدید #{order_id}</b>\n"
+        f"{type_line}"
         f"کاربر: {user.full_name} (<code>{user.id}</code>)\n"
         f"نام کاربری: @{user.username or 'ندارد'}\n"
         f"حجم: {volume} گیگابایت ({dur_label})\n"
         f"مبلغ: {amount:,} تومان\n"
         f"روش پرداخت: {pay_label}\n"
         f"وضعیت: {STATUS_LABELS['pending']}\n\n"
-        "برای تحویل سرویس، روی «🔗 ارسال لینک اتصال» بزنید و لینک را بفرستید."
+        "برای تحویل سرویس یا تایید تمدید، روی «🔗 ارسال لینک اتصال» بزنید."
     )
     for aid in get_order_handler_admin_ids():
         try:
@@ -1166,7 +1286,7 @@ async def user_orders_menu(message: Message, state: FSMContext):
     ensure_user(message.from_user)
     with db() as c:
         rows = c.execute(
-            """SELECT id, volume, duration_months, amount, status, connection_link, reject_reason
+            """SELECT id, order_type, renew_username, volume, duration_months, amount, status, connection_link, reject_reason
                FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 10""",
             (message.from_user.id,),
         ).fetchall()
@@ -1177,11 +1297,12 @@ async def user_orders_menu(message: Message, state: FSMContext):
 
     header = get_setting("txt_orders_header", DEFAULT_TEXTS["txt_orders_header"])
     blocks = [f"{header}\n"]
-    for oid, vol, dur, amt, status, link, reason in rows:
+    for oid, otype, r_user, vol, dur, amt, status, link, reason in rows:
         dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
-        line = f"• سفارش <b>#{oid}</b> — {vol} گیگ ({dur_label}) | {amt:,} تومان\n  وضعیت: {STATUS_LABELS.get(status, status)}"
+        type_str = f"تمدید <code>{r_user}</code>" if otype == "renew" else "خرید"
+        line = f"• سفارش <b>#{oid}</b> ({type_str}) — {vol} گیگ ({dur_label}) | {amt:,} تومان\n  وضعیت: {STATUS_LABELS.get(status, status)}"
         if status == "delivered" and link:
-            line += f"\n  🔗 لینک اتصال: <code>{link}</code>"
+            line += f"\n  🔗 پیام/لینک: <code>{link}</code>"
         elif status == "rejected" and reason:
             line += f"\n  📝 دلیل: {reason}"
         blocks.append(line)
@@ -1249,6 +1370,8 @@ async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot
     txt = (message.text or "").strip()
     if txt == get_btn("btn_buy"):
         await buy_menu(message, state)
+    elif txt == get_btn("btn_renew"):
+        await renew_menu(message, state)
     elif txt == get_btn("btn_wallet"):
         await wallet_menu(message, state)
     elif txt == get_btn("btn_account"):
@@ -1264,6 +1387,62 @@ async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot
 
 
 # ------------------ پنل مدیریت و دسترسی‌ها ------------------ #
+
+async def render_orders_list(message: Message, mode: str = "all", query: str | None = None, edit: bool = False):
+    clean_q = (query or "").strip().lstrip("@")
+    with db() as c:
+        if mode == "renew" and clean_q:
+            rows = c.execute(
+                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
+                   FROM orders
+                   WHERE order_type='renew' AND LOWER(COALESCE(renew_username, '')) LIKE LOWER(?)
+                   ORDER BY id DESC LIMIT 10""",
+                (f"%{clean_q}%",),
+            ).fetchall()
+            title = f"🔎 <b>نتایج جستجوی تمدید برای:</b> <code>{clean_q}</code>"
+        elif mode == "renew":
+            rows = c.execute(
+                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
+                   FROM orders WHERE order_type='renew' ORDER BY id DESC LIMIT 10"""
+            ).fetchall()
+            title = "🔄 <b>سفارش‌های تمدید اکانت</b>"
+        elif mode == "purchase":
+            rows = c.execute(
+                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
+                   FROM orders WHERE order_type!='renew' ORDER BY id DESC LIMIT 10"""
+            ).fetchall()
+            title = "🛒 <b>سفارش‌های خرید جدید</b>"
+        else:
+            rows = c.execute(
+                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
+                   FROM orders ORDER BY id DESC LIMIT 10"""
+            ).fetchall()
+            title = "📦 <b>همه سفارش‌ها</b>"
+
+    filter_kb = build_orders_filter_kb(mode if mode in {"all", "renew", "purchase"} else "renew")
+    if not rows:
+        empty_txt = f"{title}\n\nسفارشی با این مشخصات یافت نشد."
+        if edit:
+            await message.edit_text(empty_txt, reply_markup=filter_kb)
+        else:
+            await message.answer(empty_txt, reply_markup=filter_kb)
+        return
+
+    if edit:
+        await message.edit_text(f"{title} (نمایش {len(rows)} مورد اخیر):", reply_markup=filter_kb)
+    else:
+        await message.answer(f"{title} (نمایش {len(rows)} مورد اخیر):", reply_markup=filter_kb)
+
+    for oid, uid, otype, r_user, vol, dur, amt, pm, status in rows:
+        dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
+        type_str = f"🔄 تمدید (<code>{r_user or '-'}</code>)" if otype == "renew" else "🛒 خرید"
+        await message.answer(
+            f"📦 سفارش <b>#{oid}</b> | {type_str} | کاربر: <code>{uid}</code>\n"
+            f"حجم: {vol} گیگ ({dur_label}) | مبلغ: {amt:,} تومان | روش: {pm}\n"
+            f"وضعیت: {STATUS_LABELS.get(status, status)}",
+            reply_markup=admin_order_kb(oid, status),
+        )
+
 
 async def render_admin_packages(message: Message, viewer_id: int, edit: bool = True):
     show_cost = is_super_admin(viewer_id)
@@ -1662,26 +1841,20 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
-    if data == "adm:orders":
+    if data == "adm:orders" or data.startswith("adm:orders:"):
         if not has_admin_perm(uid_actor, "orders"):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
-        with db() as c:
-            rows = c.execute(
-                "SELECT id, user_id, volume, duration_months, amount, pay_method, status FROM orders ORDER BY id DESC LIMIT 10"
-            ).fetchall()
-        if not rows:
-            await call.message.answer("سفارشی ثبت نشده است.", reply_markup=back_to_admin_kb())
-        else:
-            for oid, uid, vol, dur, amt, pm, status in rows:
-                dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
-                await call.message.answer(
-                    f"📦 سفارش <b>#{oid}</b> | کاربر: <code>{uid}</code>\n"
-                    f"حجم: {vol} گیگ ({dur_label}) | مبلغ: {amt:,} تومان | روش: {pm}\n"
-                    f"وضعیت: {STATUS_LABELS.get(status, status)}",
-                    reply_markup=admin_order_kb(oid, status),
-                )
-            await call.message.answer("بازگشت به منو:", reply_markup=back_to_admin_kb())
+        parts = data.split(":")
+        mode = parts[2] if len(parts) >= 3 else "all"
+        if mode == "search_renew":
+            await state.set_state(AdminFlow.waiting_renew_search)
+            await call.message.answer(
+                "🔎 یوزر اکانت (یا بخشی از آن) را برای جستجوی سفارش‌های تمدید وارد کنید یا /cancel بزنید:"
+            )
+            await call.answer()
+            return
+        await render_orders_list(call.message, mode=mode, edit=(mode in {"all", "renew", "purchase"}))
         await call.answer()
         return
 
@@ -1697,7 +1870,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         else:
             await state.update_data(order_id=order_id, customer_id=row[0])
             await state.set_state(AdminFlow.waiting_link)
-            await call.message.answer(f"لینک اتصال سفارش #{order_id} را ارسال کنید یا /cancel بزنید:")
+            await call.message.answer(f"لینک اتصال یا متن تایید تمدید سفارش #{order_id} را ارسال کنید یا /cancel بزنید:")
         await call.answer()
         return
 
@@ -2166,6 +2339,15 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
     cur_state = await state.get_state()
     txt = (message.text or "").strip()
 
+    if cur_state == AdminFlow.waiting_renew_search.state:
+        if not has_admin_perm(uid_actor, "orders"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
+        await state.clear()
+        await render_orders_list(message, mode="renew", query=txt, edit=False)
+        return
+
     if cur_state == AdminFlow.waiting_card.state:
         if not has_admin_perm(uid_actor, "payments"):
             await state.clear()
@@ -2184,12 +2366,20 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         data = await state.get_data()
         oid, cid = data["order_id"], data["customer_id"]
         try:
-            await bot.send_message(cid, f"✅ سفارش <b>#{oid}</b> تایید و تحویل شد.\n\n🔗 لینک اتصال:\n<code>{txt}</code>")
             with db() as c:
                 ord_row = c.execute(
-                    "SELECT user_id, amount, status FROM orders WHERE id=?",
+                    "SELECT user_id, amount, status, order_type, renew_username FROM orders WHERE id=?",
                     (oid,),
                 ).fetchone()
+            if ord_row and ord_row[3] == "renew":
+                user_msg = (
+                    f"✅ تمدید اکانت <code>{ord_row[4] or '-'}</code> (سفارش <b>#{oid}</b>) تایید شد.\n\n"
+                    f"🔗 جزئیات/لینک:\n<code>{txt}</code>"
+                )
+            else:
+                user_msg = f"✅ سفارش <b>#{oid}</b> تایید و تحویل شد.\n\n🔗 لینک اتصال:\n<code>{txt}</code>"
+            await bot.send_message(cid, user_msg)
+            with db() as c:
                 c.execute(
                     "UPDATE orders SET status='delivered', connection_link=?, reject_reason=NULL, last_reminded_at=NULL WHERE id=?",
                     (txt, oid),
@@ -2205,7 +2395,7 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
                     if ref_row and ref_row[0]:
                         add_balance(ref_row[0], bonus, "referral", f"پورسانت زیرمجموعه سفارش #{oid}")
 
-            await message.answer(f"✅ لینک سفارش #{oid} ارسال شد.", reply_markup=back_to_admin_kb())
+            await message.answer(f"✅ لینک/تایید سفارش #{oid} ارسال شد.", reply_markup=back_to_admin_kb())
             await state.clear()
         except Exception as e:
             await message.answer(f"خطا در ارسال لینک: {e}")
@@ -2507,6 +2697,7 @@ async def main():
     dp.callback_query.register(checkout_callback, F.data.startswith("checkout:"))
     dp.callback_query.register(wallet_topup_start, F.data == "wallet:topup")
 
+    dp.message.register(receive_renew_username, UserFlow.waiting_renew_username)
     dp.message.register(apply_discount_msg, UserFlow.waiting_discount)
     dp.message.register(wallet_topup_amount, UserFlow.waiting_topup_amount)
     dp.message.register(wallet_topup_receipt, UserFlow.waiting_topup_receipt)
@@ -2529,6 +2720,7 @@ async def main():
             AdminFlow.waiting_broadcast,
             AdminFlow.waiting_custom_text,
             AdminFlow.waiting_add_admin,
+            AdminFlow.waiting_renew_search,
         ),
     )
 
