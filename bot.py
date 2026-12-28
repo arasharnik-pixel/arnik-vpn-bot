@@ -122,7 +122,7 @@ DEFAULT_TEXTS = {
     "txt_account_header": "👤 <b>حساب کاربری</b>",
     "txt_orders_header": "📋 <b>سفارش‌ها و اشتراک‌های اخیر شما</b>",
     "txt_referral_header": "🎁 <b>زیرمجموعه‌گیری و دعوت دوستان</b>",
-    "guide_text": "آموزش اتصال به‌زودی در این بخش قرار می‌گیرد.",
+    "guide_text": "💡 <b>بخش آموزش‌ها و دانلود نرم‌افزارها</b>\nیک زیرمنو را انتخاب کنید:",
     "support_text": "پشتیبانی و فروش: @ArnikJet\nکانال رسمی: @ArnikVpn",
     "shutdown_message": "⛔️ ربات در حال حاضر به صورت موقت خاموش است. لطفاً کمی بعد دوباره تلاش کنید.",
 }
@@ -137,7 +137,7 @@ TEXT_LABELS = {
     "txt_account_header": "عنوان بخش حساب کاربری",
     "txt_orders_header": "عنوان بخش مدیریت اشتراک‌ها",
     "txt_referral_header": "عنوان بخش دعوت دوستان",
-    "guide_text": "متن بخش آموزش‌ها",
+    "guide_text": "متن بالای منوی آموزش‌ها",
     "support_text": "متن بخش پشتیبانی",
     "shutdown_message": "پیغام خاموشی کامل ربات",
 }
@@ -157,6 +157,24 @@ def seed_default_packages(conn: sqlite3.Connection) -> None:
         conn.execute(
             "INSERT OR IGNORE INTO packages(id, volume, price, cost_price, duration_months, is_active) VALUES(?,?,?,?,?,?)",
             (pid, vol, price, cost_price, dur, active),
+        )
+
+
+def seed_default_guides(conn: sqlite3.Connection) -> None:
+    count = conn.execute("SELECT COUNT(*) FROM guides").fetchone()[0]
+    if count > 0:
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    defaults = [
+        ("📱 اندروید (Android)", 1),
+        ("🍎 آی‌او‌اس (iOS / آیفون)", 2),
+        ("💻 ویندوز (Windows)", 3),
+        ("🖥 مک و لینوکس", 4),
+    ]
+    for title, sort_order in defaults:
+        conn.execute(
+            "INSERT INTO guides(title, sort_order, created_at) VALUES(?,?,?)",
+            (title, sort_order, now),
         )
 
 
@@ -214,6 +232,28 @@ def db():
                         description TEXT,
                         created_at TEXT NOT NULL
                     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS topup_requests (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        amount INTEGER NOT NULL,
+                        receipt_file_id TEXT,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at TEXT NOT NULL
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS guides (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        title TEXT NOT NULL,
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS guide_items (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        guide_id INTEGER NOT NULL,
+                        content_type TEXT NOT NULL,
+                        text_content TEXT,
+                        file_id TEXT,
+                        created_at TEXT NOT NULL
+                    )""")
     conn.execute("""CREATE TABLE IF NOT EXISTS discounts (
                         code TEXT PRIMARY KEY,
                         discount_type TEXT NOT NULL,
@@ -263,6 +303,7 @@ def db():
             conn.execute(f"ALTER TABLE users ADD COLUMN {col} {ddl}")
 
     seed_default_packages(conn)
+    seed_default_guides(conn)
 
     for k, v in DEFAULT_FEATURES.items():
         conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES(?, ?)", (k, v))
@@ -313,10 +354,8 @@ def get_sub_btn(key):
 def build_duration_kb():
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(text=get_sub_btn("sub_dur_1"), callback_data="dur:1"),
-                InlineKeyboardButton(text=get_sub_btn("sub_dur_3"), callback_data="dur:3"),
-            ]
+            [InlineKeyboardButton(text=get_sub_btn("sub_dur_1"), callback_data="dur:1")],
+            [InlineKeyboardButton(text=get_sub_btn("sub_dur_3"), callback_data="dur:3")],
         ]
     )
 
@@ -395,7 +434,7 @@ def remove_sub_admin(user_id: int) -> bool:
         return cur.rowcount > 0
 
 
-def format_admin_identity(user_id: int) -> str:
+def format_user_identity(user_id: int) -> str:
     with db() as c:
         row = c.execute(
             "SELECT first_name, username FROM users WHERE user_id=?",
@@ -403,15 +442,19 @@ def format_admin_identity(user_id: int) -> str:
         ).fetchone()
     if not row:
         return f"<code>{user_id}</code>"
-    fname, uname = row[0] or "", row[1] or ""
+    fname, uname = (row[0] or "").strip(), (row[1] or "").strip()
     parts: list[str] = []
-    if fname.strip():
-        parts.append(fname.strip())
-    if uname.strip():
-        parts.append(f"@{uname.strip()}")
+    if fname:
+        parts.append(fname)
+    if uname:
+        parts.append(f"@{uname}")
     if parts:
-        return f"{' '.join(parts)} (<code>{user_id}</code>)"
+        return f"{' | '.join(parts)} (<code>{user_id}</code>)"
     return f"<code>{user_id}</code>"
+
+
+def format_admin_identity(user_id: int) -> str:
+    return format_user_identity(user_id)
 
 
 def get_all_admin_ids() -> set[int]:
@@ -491,24 +534,18 @@ def build_orders_filter_kb(mode: str = "all") -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(
-                    text=("• همه •" if mode == "all" else "همه"),
-                    callback_data="adm:orders:all",
-                ),
-                InlineKeyboardButton(
-                    text=("• 🔄 تمدید •" if mode == "renew" else "🔄 تمدید"),
-                    callback_data="adm:orders:renew",
-                ),
-                InlineKeyboardButton(
-                    text=("• 🛒 خرید •" if mode == "purchase" else "🛒 خرید"),
-                    callback_data="adm:orders:purchase",
-                ),
+                InlineKeyboardButton(text=("• همه •" if mode == "all" else "همه"), callback_data="adm:orders:all"),
+                InlineKeyboardButton(text=("• 🔄 تمدید •" if mode == "renew" else "🔄 تمدید"), callback_data="adm:orders:renew"),
+                InlineKeyboardButton(text=("• 🛒 خرید •" if mode == "purchase" else "🛒 خرید"), callback_data="adm:orders:purchase"),
             ],
             [
-                InlineKeyboardButton(
-                    text="🔎 جستجوی تمدید با یوزر",
-                    callback_data="adm:orders:search_renew",
-                )
+                InlineKeyboardButton(text="🔎 جستجوی کاربر", callback_data="adm:orders:search_user"),
+                InlineKeyboardButton(text="🔎 جستجوی یوزر تمدید", callback_data="adm:orders:search_renew"),
+            ],
+            [
+                InlineKeyboardButton(text="📄 فایل روزانه", callback_data="ord_rep:day"),
+                InlineKeyboardButton(text="📄 فایل هفتگی", callback_data="ord_rep:week"),
+                InlineKeyboardButton(text="📄 فایل ماهانه", callback_data="ord_rep:month"),
             ],
             [InlineKeyboardButton(text="↩️ بازگشت به پنل مدیریت", callback_data="adm:home")],
         ]
@@ -578,6 +615,7 @@ class AdminFlow(StatesGroup):
     waiting_card = State()
     waiting_link = State()
     waiting_reject_reason = State()
+    waiting_topup_reject = State()
     waiting_add_pkg = State()
     waiting_edit_pkg = State()
     waiting_edit_pkg_cost = State()
@@ -591,6 +629,10 @@ class AdminFlow(StatesGroup):
     waiting_custom_text = State()
     waiting_add_admin = State()
     waiting_renew_search = State()
+    waiting_order_user_search = State()
+    waiting_guide_title = State()
+    waiting_guide_content = State()
+    waiting_restore_db = State()
 
 
 def back_to_admin_kb():
@@ -601,15 +643,25 @@ def back_to_admin_kb():
 
 def admin_order_kb(order_id, status="pending"):
     if status in {"delivered", "rejected"}:
-        label = "🔗 ارسال مجدد لینک/عکس" if status == "delivered" else "🔗 ارسال لینک/عکس"
         return InlineKeyboardMarkup(
-            inline_keyboard=[[InlineKeyboardButton(text=label, callback_data=f"link:{order_id}")]]
+            inline_keyboard=[[InlineKeyboardButton(text="🔗 ارسال مجدد لینک/عکس", callback_data=f"link:{order_id}")]]
         )
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🔗 ارسال لینک / عکس", callback_data=f"link:{order_id}"),
                 InlineKeyboardButton(text="❌ رد سفارش", callback_data=f"reject:{order_id}"),
+            ]
+        ]
+    )
+
+
+def admin_topup_kb(topup_id: int):
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ تایید و شارژ کیف پول", callback_data=f"topup:ok:{topup_id}"),
+                InlineKeyboardButton(text="❌ رد درخواست", callback_data=f"topup:no:{topup_id}"),
             ]
         ]
     )
@@ -736,6 +788,71 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
     lines.append(f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>")
 
     return "\n".join(lines), info
+
+
+def build_report_file_bytes(period: str, include_profit: bool = False) -> tuple[bytes, str, str]:
+    _, info = build_stats_report(period, include_profit=include_profit)
+    now = datetime.now(timezone.utc)
+    lines = [
+        f"گزارش فروش و سفارش‌ها ({info['period_label']})",
+        f"زمان تولید فایل: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        f"مبدا محاسبه: {info['since']}",
+        f"کاربران جدید: {info['new_users']} (کل: {info['total_users']})",
+        f"کل سفارش‌ها: {info['ord_cnt']} | تحویل‌شده: {info['del_cnt']}",
+        f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
+        f"تمدید اکانت: {info['renew_del_cnt']} تحویل‌شده از {info['renew_ord_cnt']} | فروش: {info['renew_rev']} تومان",
+        f"خرید جدید: {info['buy_del_cnt']} تحویل‌شده از {info['buy_ord_cnt']} | فروش: {info['buy_rev']} تومان",
+    ]
+    if include_profit:
+        lines += [
+            f"مجموع قیمت خرید (بیس): {info['cost_total']} تومان",
+            f"سود خالص: {info['profit_total']} تومان",
+        ]
+    lines.append(f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان")
+
+    period_days = {"day": 1, "week": 7, "month": 30}.get(period, 1)
+    since_iso = (now - timedelta(days=period_days)).isoformat()
+    with db() as c:
+        rows = c.execute(
+            """SELECT id, user_id, username, first_name, order_type, renew_username, volume, duration_months, amount, status, created_at
+               FROM orders WHERE created_at >= ? ORDER BY id DESC""",
+            (since_iso,),
+        ).fetchall()
+
+    lines.append("\n--- لیست سفارش‌های بازه ---")
+    for oid, uid, uname, fname, otype, r_user, vol, dur, amt, st, created in rows:
+        t_str = f"تمدید({r_user or '-'})" if otype == "renew" else "خرید"
+        lines.append(f"#{oid} | {fname or '-'} (@{uname or '-'}) [{uid}] | {t_str} | {vol}GB/{dur}M | {amt}T | {st} | {created[:16]}")
+
+    fname = f"orders_report_{period}_{now.strftime('%Y%m%d_%H%M')}.txt"
+    return ("\n".join(lines) + "\n").encode("utf-8"), fname, info["period_label"]
+
+
+def build_wallet_report_file_bytes() -> tuple[bytes, str]:
+    now = datetime.now(timezone.utc)
+    with db() as c:
+        rows = c.execute(
+            "SELECT user_id, first_name, username, balance, is_blocked, created_at FROM users ORDER BY balance DESC, user_id DESC"
+        ).fetchall()
+        total_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
+
+    lines = [
+        "گزارش موجودی کیف پول کاربران",
+        f"زمان تولید فایل: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+        f"تعداد کاربران: {len(rows)}",
+        f"جمع کل موجودی کیف پول‌ها: {total_bal:,} تومان",
+        "-" * 70,
+    ]
+    for uid, fname, uname, bal, blocked, created_at in rows:
+        status = "مسدود" if blocked else "آزاد"
+        u_str = f"@{uname}" if uname else "ندارد"
+        created_short = (created_at or "")[:16]
+        lines.append(
+            f"ID: {uid} | نام: {fname or '-'} | یوزرنیم: {u_str} | موجودی: {bal:,} تومان | وضعیت: {status} | عضویت: {created_short}"
+        )
+
+    fname = f"wallet_balances_{now.strftime('%Y%m%d_%H%M')}.txt"
+    return ("\n".join(lines) + "\n").encode("utf-8"), fname
 
 
 def build_stats_kb(period: str):
@@ -915,20 +1032,10 @@ async def choose_duration(call: CallbackQuery, state: FSMContext):
         await call.answer("برای این مدت‌زمان سرویسی ثبت نشده است.", show_alert=True)
         return
 
-    rows = []
-    row = []
-    for pid, vol, price in pkgs:
-        row.append(
-            InlineKeyboardButton(
-                text=f"{vol} گیگ | {price:,} تومان",
-                callback_data=f"pkg:{pid}",
-            )
-        )
-        if len(row) == 2:
-            rows.append(row)
-            row = []
-    if row:
-        rows.append(row)
+    rows = [
+        [InlineKeyboardButton(text=f"📦 {vol} گیگ — {price:,} تومان", callback_data=f"pkg:{pid}")]
+        for pid, vol, price in pkgs
+    ]
     rows.append([InlineKeyboardButton(text=get_sub_btn("sub_dur_back"), callback_data="dur:back")])
 
     header = get_setting("txt_buy_header", DEFAULT_TEXTS["txt_buy_header"])
@@ -1312,23 +1419,32 @@ async def wallet_topup_receipt(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     amount = data["topup_amount"]
     user = message.from_user
-    await state.clear()
-    await message.answer("✅ درخواست شارژ و رسید شما برای مدیر ارسال شد.", reply_markup=build_main_kb())
+    receipt_id = message.photo[-1].file_id
 
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO topup_requests(user_id, amount, receipt_file_id, status, created_at) VALUES(?,?,?,'pending',?)",
+            (user.id, amount, receipt_id, datetime.now(timezone.utc).isoformat()),
+        )
+        topup_id = cur.lastrowid
+        c.commit()
+
+    await state.clear()
+    await message.answer(
+        f"✅ درخواست شارژ <b>#{topup_id}</b> ({amount:,} تومان) ثبت شد. پس از بررسی مدیر، نتیجه برای شما ارسال می‌شود.",
+        reply_markup=build_main_kb(),
+    )
+
+    caption = (
+        f"💳 <b>درخواست شارژ کیف پول #{topup_id}</b>\n"
+        f"کاربر: {user.full_name} (@{user.username or 'ندارد'} | <code>{user.id}</code>)\n"
+        f"مبلغ درخواستی: <b>{amount:,} تومان</b>"
+    )
     for aid in get_all_admin_ids():
         if not has_admin_perm(aid, "wallet"):
             continue
         try:
-            await bot.send_photo(
-                aid,
-                message.photo[-1].file_id,
-                caption=(
-                    f"💳 <b>درخواست شارژ کیف پول</b>\n"
-                    f"کاربر: {user.full_name} (<code>{user.id}</code>)\n"
-                    f"مبلغ: <b>{amount:,} تومان</b>\n"
-                    f"برای شارژ از پنل مدیریت -> کیف پول و تراکنش‌ها اقدام کنید."
-                ),
-            )
+            await bot.send_photo(aid, receipt_id, caption=caption, reply_markup=admin_topup_kb(topup_id))
         except Exception:
             pass
 
@@ -1410,7 +1526,52 @@ async def guide_menu(message: Message, state: FSMContext):
     if is_blocked(message.from_user.id):
         return
     await state.clear()
-    await message.answer(get_setting("guide_text", DEFAULT_TEXTS["guide_text"]))
+    with db() as c:
+        guides = c.execute("SELECT id, title FROM guides ORDER BY sort_order ASC, id ASC").fetchall()
+
+    header = get_setting("guide_text", DEFAULT_TEXTS["guide_text"])
+    if not guides:
+        await message.answer(f"{header}\n\nهنوز زیرمنوی آموزشی ثبت نشده است.")
+        return
+
+    rows = [[InlineKeyboardButton(text=title, callback_data=f"guide:open:{gid}")] for gid, title in guides]
+    await message.answer(header, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+async def guide_open_callback(call: CallbackQuery, bot: Bot):
+    gid = int(call.data.split(":")[2])
+    with db() as c:
+        g = c.execute("SELECT title FROM guides WHERE id=?", (gid,)).fetchone()
+        if not g:
+            await call.answer("این بخش یافت نشد.", show_alert=True)
+            return
+        items = c.execute(
+            "SELECT content_type, text_content, file_id FROM guide_items WHERE guide_id=? ORDER BY id ASC",
+            (gid,),
+        ).fetchall()
+
+    await call.answer()
+    await call.message.answer(f"📚 <b>{g[0]}</b>")
+    if not items:
+        await call.message.answer("هنوز محتوایی برای این بخش ثبت نشده است.")
+        return
+
+    for ctype, text_val, fid in items:
+        try:
+            if ctype == "text":
+                await call.message.answer(text_val or "")
+            elif ctype == "photo" and fid:
+                await bot.send_photo(call.from_user.id, fid, caption=text_val or None)
+            elif ctype == "video" and fid:
+                await bot.send_video(call.from_user.id, fid, caption=text_val or None)
+            elif ctype == "document" and fid:
+                await bot.send_document(call.from_user.id, fid, caption=text_val or None)
+            elif ctype == "voice" and fid:
+                await bot.send_voice(call.from_user.id, fid, caption=text_val or None)
+            elif ctype == "audio" and fid:
+                await bot.send_audio(call.from_user.id, fid, caption=text_val or None)
+        except Exception:
+            pass
 
 
 async def support_menu(message: Message, state: FSMContext):
@@ -1442,60 +1603,203 @@ async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot
 
 # ------------------ پنل مدیریت و دسترسی‌ها ------------------ #
 
-async def render_orders_list(message: Message, mode: str = "all", query: str | None = None, edit: bool = False):
-    clean_q = (query or "").strip().lstrip("@")
+async def render_guides_admin(message: Message, edit: bool = True):
     with db() as c:
-        if mode == "renew" and clean_q:
+        guides = c.execute("SELECT id, title FROM guides ORDER BY sort_order ASC, id ASC").fetchall()
+        counts = dict(
+            c.execute("SELECT guide_id, COUNT(*) FROM guide_items GROUP BY guide_id").fetchall()
+        )
+
+    lines = ["📚 <b>مدیریت آموزش‌ها و زیرمنوها</b>\n"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if not guides:
+        lines.append("هنوز زیرمنویی ساخته نشده است.")
+    else:
+        for gid, title in guides:
+            cnt = counts.get(gid, 0)
+            lines.append(f"• {title} — <b>{cnt}</b> آیتم")
+            kb_rows.append([
+                InlineKeyboardButton(text=f"📂 {title}", callback_data=f"agd:manage:{gid}"),
+                InlineKeyboardButton(text="🗑 حذف", callback_data=f"agd:del:{gid}"),
+            ])
+    kb_rows.append([InlineKeyboardButton(text="➕ ساخت زیرمنوی جدید", callback_data="agd:add")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت به تنظیمات", callback_data="adm:settings")])
+
+    text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def render_guide_items_admin(message: Message, gid: int, edit: bool = True):
+    with db() as c:
+        g = c.execute("SELECT id, title FROM guides WHERE id=?", (gid,)).fetchone()
+        if not g:
+            await render_guides_admin(message, edit=edit)
+            return
+        items = c.execute(
+            "SELECT id, content_type, text_content FROM guide_items WHERE guide_id=? ORDER BY id ASC",
+            (gid,),
+        ).fetchall()
+
+    type_labels = {
+        "text": "📝 متن",
+        "photo": "🖼 عکس",
+        "video": "🎬 ویدئو",
+        "document": "📎 فایل",
+        "voice": "🎙 ویس",
+        "audio": "🎵 صدا",
+    }
+    lines = [f"📂 <b>زیرمنوی: {g[1]}</b>\n"]
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    if not items:
+        lines.append("هیچ محتوایی در این زیرمنو ثبت نشده است.")
+    else:
+        for iid, ctype, t_val in items:
+            preview = (t_val or "").replace("\n", " ")[:35]
+            lines.append(f"• #{iid} | {type_labels.get(ctype, ctype)} {f'— {preview}' if preview else ''}")
+            kb_rows.append([
+                InlineKeyboardButton(text=f"🗑 حذف آیتم #{iid}", callback_data=f"agd:item_del:{gid}:{iid}")
+            ])
+
+    kb_rows.append([InlineKeyboardButton(text="➕ افزودن متن / عکس / فایل / ویدئو", callback_data=f"agd:add_item:{gid}")])
+    kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت به لیست آموزش‌ها", callback_data="adm:guides")])
+
+    text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def render_wallet_admin_menu(message: Message, edit: bool = True):
+    with db() as c:
+        pending_cnt = c.execute("SELECT COUNT(*) FROM topup_requests WHERE status='pending'").fetchone()[0]
+        txs = c.execute(
+            """SELECT t.id, t.user_id, t.amount, t.tx_type, t.description,
+                      COALESCE(u.first_name, ''), COALESCE(u.username, '')
+               FROM transactions t
+               LEFT JOIN users u ON u.user_id = t.user_id
+               ORDER BY t.id DESC LIMIT 10"""
+        ).fetchall()
+    lines = ["💰 <b>کیف پول و تراکنش‌های اخیر</b>\n"]
+    if not txs:
+        lines.append("تراکنشی ثبت نشده است.")
+    else:
+        for tid, uid, amt, _, desc, fname, uname in txs:
+            sign = "+" if amt >= 0 else ""
+            u_str = f"@{uname}" if uname else "بدون یوزرنیم"
+            lines.append(
+                f"• #{tid} | <b>{fname or '-'}</b> ({u_str} | <code>{uid}</code>) | "
+                f"<b>{sign}{amt:,} تومان</b> ({desc or '-'})"
+            )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"⏳ درخواست‌های شارژ در انتظار ({pending_cnt})", callback_data="adm:topups")],
+            [InlineKeyboardButton(text="📊 گزارش موجودی کاربران", callback_data="adm:wallet_report")],
+            [InlineKeyboardButton(text="💳 شارژ/کسر موجودی کاربر", callback_data="adm:users")],
+            [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
+        ]
+    )
+    text = "\n".join(lines)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
+
+async def render_orders_list(
+    message: Message,
+    mode: str = "all",
+    query: str | None = None,
+    user_query: str | None = None,
+    edit: bool = False,
+):
+    clean_q = (query or "").strip().lstrip("@")
+    clean_u = (user_query or "").strip().lstrip("@")
+
+    with db() as c:
+        if clean_u:
             rows = c.execute(
-                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
-                   FROM orders
-                   WHERE order_type='renew' AND LOWER(COALESCE(renew_username, '')) LIKE LOWER(?)
-                   ORDER BY id DESC LIMIT 10""",
+                """SELECT o.id, o.user_id, o.order_type, o.renew_username, o.volume, o.duration_months, o.amount, o.pay_method, o.status,
+                          COALESCE(u.first_name, o.first_name, ''), COALESCE(u.username, o.username, '')
+                   FROM orders o
+                   LEFT JOIN users u ON u.user_id = o.user_id
+                   WHERE CAST(o.user_id AS TEXT) LIKE ?
+                      OR LOWER(COALESCE(u.username, o.username, '')) LIKE LOWER(?)
+                      OR LOWER(COALESCE(u.first_name, o.first_name, '')) LIKE LOWER(?)
+                   ORDER BY o.id DESC LIMIT 12""",
+                (f"%{clean_u}%", f"%{clean_u}%", f"%{clean_u}%"),
+            ).fetchall()
+            title = f"🔎 <b>نتایج جستجوی کاربر:</b> <code>{clean_u}</code>"
+        elif mode == "renew" and clean_q:
+            rows = c.execute(
+                """SELECT o.id, o.user_id, o.order_type, o.renew_username, o.volume, o.duration_months, o.amount, o.pay_method, o.status,
+                          COALESCE(u.first_name, o.first_name, ''), COALESCE(u.username, o.username, '')
+                   FROM orders o
+                   LEFT JOIN users u ON u.user_id = o.user_id
+                   WHERE o.order_type='renew' AND LOWER(COALESCE(o.renew_username, '')) LIKE LOWER(?)
+                   ORDER BY o.id DESC LIMIT 12""",
                 (f"%{clean_q}%",),
             ).fetchall()
-            title = f"🔎 <b>نتایج جستجوی تمدید برای:</b> <code>{clean_q}</code>"
+            title = f"🔎 <b>نتایج جستجوی تمدید:</b> <code>{clean_q}</code>"
         elif mode == "renew":
             rows = c.execute(
-                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
-                   FROM orders WHERE order_type='renew' ORDER BY id DESC LIMIT 10"""
+                """SELECT o.id, o.user_id, o.order_type, o.renew_username, o.volume, o.duration_months, o.amount, o.pay_method, o.status,
+                          COALESCE(u.first_name, o.first_name, ''), COALESCE(u.username, o.username, '')
+                   FROM orders o
+                   LEFT JOIN users u ON u.user_id = o.user_id
+                   WHERE o.order_type='renew' ORDER BY o.id DESC LIMIT 12"""
             ).fetchall()
             title = "🔄 <b>سفارش‌های تمدید اکانت</b>"
         elif mode == "purchase":
             rows = c.execute(
-                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
-                   FROM orders WHERE order_type!='renew' ORDER BY id DESC LIMIT 10"""
+                """SELECT o.id, o.user_id, o.order_type, o.renew_username, o.volume, o.duration_months, o.amount, o.pay_method, o.status,
+                          COALESCE(u.first_name, o.first_name, ''), COALESCE(u.username, o.username, '')
+                   FROM orders o
+                   LEFT JOIN users u ON u.user_id = o.user_id
+                   WHERE o.order_type!='renew' ORDER BY o.id DESC LIMIT 12"""
             ).fetchall()
             title = "🛒 <b>سفارش‌های خرید جدید</b>"
         else:
             rows = c.execute(
-                """SELECT id, user_id, order_type, renew_username, volume, duration_months, amount, pay_method, status
-                   FROM orders ORDER BY id DESC LIMIT 10"""
+                """SELECT o.id, o.user_id, o.order_type, o.renew_username, o.volume, o.duration_months, o.amount, o.pay_method, o.status,
+                          COALESCE(u.first_name, o.first_name, ''), COALESCE(u.username, o.username, '')
+                   FROM orders o
+                   LEFT JOIN users u ON u.user_id = o.user_id
+                   ORDER BY o.id DESC LIMIT 12"""
             ).fetchall()
-            title = "📦 <b>همه سفارش‌ها</b>"
+            title = "📦 <b>مدیریت سفارش‌ها</b>"
 
-    filter_kb = build_orders_filter_kb(mode if mode in {"all", "renew", "purchase"} else "renew")
+    filter_kb_rows = build_orders_filter_kb(mode if mode in {"all", "renew", "purchase"} else "all").inline_keyboard
+    order_btn_rows: list[list[InlineKeyboardButton]] = []
+    lines = [title, ""]
+
     if not rows:
-        empty_txt = f"{title}\n\nسفارشی با این مشخصات یافت نشد."
-        if edit:
-            await message.edit_text(empty_txt, reply_markup=filter_kb)
-        else:
-            await message.answer(empty_txt, reply_markup=filter_kb)
-        return
-
-    if edit:
-        await message.edit_text(f"{title} (نمایش {len(rows)} مورد اخیر):", reply_markup=filter_kb)
+        lines.append("سفارشی با این مشخصات یافت نشد.")
     else:
-        await message.answer(f"{title} (نمایش {len(rows)} مورد اخیر):", reply_markup=filter_kb)
+        for oid, uid, otype, r_user, vol, dur, amt, pm, status, fname, uname in rows:
+            dur_label = "۱م" if dur == 1 else "۳م"
+            t_str = f"تمدید:{r_user or '-'}" if otype == "renew" else "خرید"
+            u_str = f"@{uname}" if uname else "-"
+            st_icon = "✅" if status == "delivered" else ("❌" if status == "rejected" else "⏳")
+            lines.append(
+                f"{st_icon} <b>#{oid}</b> | {fname or '-'} ({u_str} | <code>{uid}</code>) | {t_str} | {vol}G/{dur_label} | {amt:,}ت"
+            )
+            order_btn_rows.append([
+                InlineKeyboardButton(text=f"🔗 لینک #{oid}", callback_data=f"link:{oid}"),
+                InlineKeyboardButton(text=f"❌ رد #{oid}", callback_data=f"reject:{oid}"),
+            ])
 
-    for oid, uid, otype, r_user, vol, dur, amt, pm, status in rows:
-        dur_label = "۱ ماهه" if dur == 1 else "۳ ماهه"
-        type_str = f"🔄 تمدید (<code>{r_user or '-'}</code>)" if otype == "renew" else "🛒 خرید"
-        await message.answer(
-            f"📦 سفارش <b>#{oid}</b> | {type_str} | کاربر: <code>{uid}</code>\n"
-            f"حجم: {vol} گیگ ({dur_label}) | مبلغ: {amt:,} تومان | روش: {pm}\n"
-            f"وضعیت: {STATUS_LABELS.get(status, status)}",
-            reply_markup=admin_order_kb(oid, status),
-        )
+    full_kb = InlineKeyboardMarkup(inline_keyboard=order_btn_rows + filter_kb_rows)
+    text = "\n".join(lines)
+    if edit:
+        await message.edit_text(text, reply_markup=full_kb)
+    else:
+        await message.answer(text, reply_markup=full_kb)
 
 
 async def render_admin_packages(message: Message, viewer_id: int, edit: bool = True):
@@ -1901,14 +2205,155 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             return
         parts = data.split(":")
         mode = parts[2] if len(parts) >= 3 else "all"
-        if mode == "search_renew":
-            await state.set_state(AdminFlow.waiting_renew_search)
-            await call.message.answer(
-                "🔎 یوزر اکانت (یا بخشی از آن) را برای جستجوی سفارش‌های تمدید وارد کنید یا /cancel بزنید:"
-            )
+        if mode == "search_user":
+            await state.set_state(AdminFlow.waiting_order_user_search)
+            await call.message.answer("🔎 شناسه عددی، نام یا @یوزرنیم کاربر را برای جستجوی سفارش‌ها وارد کنید یا /cancel بزنید:")
             await call.answer()
             return
-        await render_orders_list(call.message, mode=mode, edit=(mode in {"all", "renew", "purchase"}))
+        if mode == "search_renew":
+            await state.set_state(AdminFlow.waiting_renew_search)
+            await call.message.answer("🔎 یوزر اکانت (یا بخشی از آن) را برای جستجوی سفارش‌های تمدید وارد کنید یا /cancel بزنید:")
+            await call.answer()
+            return
+        await render_orders_list(call.message, mode=mode, edit=True)
+        await call.answer()
+        return
+
+    if data.startswith("ord_rep:"):
+        if not has_admin_perm(uid_actor, "orders") and not has_admin_perm(uid_actor, "stats"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        period = data.split(":")[1]
+        raw_bytes, fname, period_label = build_report_file_bytes(period, include_profit=is_super_admin(uid_actor))
+        await call.message.answer_document(
+            BufferedInputFile(raw_bytes, filename=fname),
+            caption=f"📄 فایل گزارش {period_label}",
+        )
+        await call.answer("فایل گزارش ارسال شد.")
+        return
+
+    if data == "adm:topups":
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        with db() as c:
+            rows = c.execute(
+                """SELECT r.id, r.user_id, r.amount, r.receipt_file_id,
+                          COALESCE(u.first_name, ''), COALESCE(u.username, '')
+                   FROM topup_requests r
+                   LEFT JOIN users u ON u.user_id = r.user_id
+                   WHERE r.status='pending' ORDER BY r.id DESC LIMIT 10"""
+            ).fetchall()
+        await call.answer()
+        if not rows:
+            await call.message.answer("هیچ درخواست شارژ در انتظاری وجود ندارد.", reply_markup=back_to_admin_kb())
+            return
+        for tid, uid, amt, fid, fname, uname in rows:
+            caption = (
+                f"💳 <b>درخواست شارژ در انتظار #{tid}</b>\n"
+                f"کاربر: {fname or '-'} (@{uname or 'ندارد'} | <code>{uid}</code>)\n"
+                f"مبلغ: <b>{amt:,} تومان</b>"
+            )
+            if fid:
+                await bot.send_photo(uid_actor, fid, caption=caption, reply_markup=admin_topup_kb(tid))
+            else:
+                await bot.send_message(uid_actor, caption, reply_markup=admin_topup_kb(tid))
+        return
+
+    if data == "adm:wallet_report":
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        with db() as c:
+            rows = c.execute(
+                "SELECT user_id, first_name, username, balance, is_blocked FROM users ORDER BY balance DESC, user_id DESC LIMIT 50"
+            ).fetchall()
+            total_bal = c.execute("SELECT COALESCE(SUM(balance), 0) FROM users").fetchone()[0]
+        lines = [
+            f"📊 <b>گزارش موجودی کیف پول کاربران</b> (جمع کل: <b>{total_bal:,} تومان</b>)\n"
+        ]
+        for uid, fname, uname, bal, blocked in rows:
+            u_str = f"@{uname}" if uname else "بدون یوزرنیم"
+            st = "⛔️" if blocked else "✅"
+            lines.append(f"{st} <b>{fname or '-'}</b> ({u_str} | <code>{uid}</code>) — <b>{bal:,} تومان</b>")
+        await call.message.edit_text(
+            "\n".join(lines),
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text="📄 خروجی TXT موجودی‌ها", callback_data="wallet:export_txt")],
+                    [InlineKeyboardButton(text="↩️ بازگشت به کیف پول", callback_data="adm:wallet")],
+                ]
+            ),
+        )
+        await call.answer()
+        return
+
+    if data == "wallet:export_txt":
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        raw_bytes, fname = build_wallet_report_file_bytes()
+        await call.message.answer_document(
+            BufferedInputFile(raw_bytes, filename=fname),
+            caption="📄 فایل گزارش کامل موجودی کیف پول کاربران",
+        )
+        await call.answer("فایل TXT ارسال شد.")
+        return
+
+    if data.startswith("topup:ok:"):
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        topup_id = int(data.split(":")[2])
+        with db() as c:
+            row = c.execute(
+                "SELECT user_id, amount, status FROM topup_requests WHERE id=?",
+                (topup_id,),
+            ).fetchone()
+            if not row:
+                await call.answer("درخواست یافت نشد.", show_alert=True)
+                return
+            uid, amt, st = row
+            if st != "pending":
+                await call.answer("این درخواست قبلاً تعیین تکلیف شده است.", show_alert=True)
+                return
+            c.execute("UPDATE topup_requests SET status='approved' WHERE id=?", (topup_id,))
+            c.commit()
+
+        add_balance(uid, amt, "topup_approved", f"تایید درخواست شارژ #{topup_id}")
+        new_bal = get_balance(uid)
+        try:
+            await bot.send_message(
+                uid,
+                f"✅ درخواست شارژ کیف پول شما (<b>#{topup_id}</b>) به مبلغ <b>{amt:,} تومان</b> تایید و اعمال شد.\n"
+                f"موجودی جدید کیف پول شما: <b>{new_bal:,} تومان</b>",
+            )
+        except Exception:
+            pass
+        try:
+            await call.message.edit_caption(
+                caption=(call.message.caption or "") + f"\n\n✅ <b>تایید شد</b> توسط مدیر {uid_actor}"
+            )
+        except Exception:
+            pass
+        await call.answer("کیف پول کاربر شارژ شد.")
+        return
+
+    if data.startswith("topup:no:"):
+        if not has_admin_perm(uid_actor, "wallet"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        topup_id = int(data.split(":")[2])
+        with db() as c:
+            row = c.execute("SELECT user_id, amount, status FROM topup_requests WHERE id=?", (topup_id,)).fetchone()
+        if not row or row[2] != "pending":
+            await call.answer("درخواست معتبر یا در انتظار نیست.", show_alert=True)
+            return
+        await state.update_data(topup_id=topup_id, topup_uid=row[0], topup_amt=row[1])
+        await state.set_state(AdminFlow.waiting_topup_reject)
+        await call.message.answer(
+            f"متن یا <b>عکس + کپشن</b> دلیل رد درخواست شارژ #{topup_id} را بفرستید (یا /cancel بزنید):"
+        )
         await call.answer()
         return
 
@@ -2014,24 +2459,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         if not has_admin_perm(uid_actor, "wallet"):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
-        with db() as c:
-            txs = c.execute(
-                "SELECT id, user_id, amount, tx_type, description FROM transactions ORDER BY id DESC LIMIT 10"
-            ).fetchall()
-        lines = ["💰 <b>تراکنش‌های اخیر کیف پول</b>\n"]
-        if not txs:
-            lines.append("تراکنشی ثبت نشده است.")
-        else:
-            for tid, uid, amt, _, desc in txs:
-                sign = "+" if amt >= 0 else ""
-                lines.append(f"• #{tid} | کاربر <code>{uid}</code> | {sign}{amt:,} تومان ({desc or '-'})")
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="💳 شارژ/کسر موجودی کاربر", callback_data="adm:users")],
-                [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
-            ]
-        )
-        await call.message.edit_text("\n".join(lines), reply_markup=kb)
+        await render_wallet_admin_menu(call.message, edit=True)
         await call.answer()
         return
 
@@ -2105,32 +2533,10 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
         period = data.split(":")[2]
-        show_profit = is_super_admin(uid_actor)
-        _, info = build_stats_report(period, include_profit=show_profit)
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        content_lines = [
-            f"گزارش فروش و آمار ({info['period_label']})",
-            f"زمان ثبت گزارش: {now_str}",
-            f"مبدا محاسبه: {info['since']}",
-            f"کاربران جدید در بازه: {info['new_users']}",
-            f"کل کاربران: {info['total_users']}",
-            f"تعداد سفارش‌ها در بازه: {info['ord_cnt']}",
-            f"سفارش‌های تحویل‌شده: {info['del_cnt']}",
-            f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
-            f"تمدید اکانت: {info['renew_del_cnt']} تحویل‌شده از {info['renew_ord_cnt']} ثبت | فروش: {info['renew_rev']} تومان",
-            f"خرید جدید: {info['buy_del_cnt']} تحویل‌شده از {info['buy_ord_cnt']} ثبت | فروش: {info['buy_rev']} تومان",
-        ]
-        if show_profit:
-            content_lines += [
-                f"مجموع قیمت خرید (بیس): {info['cost_total']} تومان",
-                f"سود خالص: {info['profit_total']} تومان",
-            ]
-        content_lines.append(f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان")
-        content = "\n".join(content_lines) + "\n"
-        fname = f"sales_report_{period}_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.txt"
+        raw_bytes, fname, period_label = build_report_file_bytes(period, include_profit=is_super_admin(uid_actor))
         await call.message.answer_document(
-            BufferedInputFile(content.encode("utf-8"), filename=fname),
-            caption=f"💾 گزارش {info['period_label']} ذخیره و ارسال شد.",
+            BufferedInputFile(raw_bytes, filename=fname),
+            caption=f"💾 گزارش {period_label} ذخیره و ارسال شد.",
         )
         await call.answer("گزارش ذخیره شد.")
         return
@@ -2159,30 +2565,10 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
             return
         show_profit = is_super_admin(uid_actor)
-        _, info = build_stats_report("month", include_profit=show_profit)
+        raw_bytes, fname, _ = build_report_file_bytes("month", include_profit=show_profit)
         now = datetime.now(timezone.utc)
-        content_lines = [
-            "بکاپ آمار پیش از صفر شدن",
-            f"زمان صفر شدن: {now.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            f"مبدا قبلی: {info['since']}",
-            f"کاربران جدید ثبت‌شده از مبدا: {info['new_users']}",
-            f"کل کاربران: {info['total_users']}",
-            f"کل سفارش‌ها از مبدا: {info['ord_cnt']}",
-            f"سفارش‌های تحویل‌شده: {info['del_cnt']}",
-            f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
-            f"تمدید اکانت: {info['renew_del_cnt']} تحویل‌شده از {info['renew_ord_cnt']} ثبت | فروش: {info['renew_rev']} تومان",
-            f"خرید جدید: {info['buy_del_cnt']} تحویل‌شده از {info['buy_ord_cnt']} ثبت | فروش: {info['buy_rev']} تومان",
-        ]
-        if show_profit:
-            content_lines += [
-                f"مجموع قیمت خرید (بیس): {info['cost_total']} تومان",
-                f"سود خالص: {info['profit_total']} تومان",
-            ]
-        content_lines.append(f"مجموع موجودی کیف پول کاربران: {info['tot_bal']} تومان")
-        content = "\n".join(content_lines) + "\n"
-        fname = f"stats_backup_before_reset_{now.strftime('%Y%m%d_%H%M')}.txt"
         await call.message.answer_document(
-            BufferedInputFile(content.encode("utf-8"), filename=fname),
+            BufferedInputFile(raw_bytes, filename=fname.replace("orders_report_", "stats_backup_before_reset_")),
             caption="💾 بکاپ آمار پیش از صفر شدن",
         )
         set_setting("stats_reset_at", now.isoformat())
@@ -2208,15 +2594,94 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             return
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
+                [InlineKeyboardButton(text="📚 مدیریت آموزش‌ها و زیرمنوها", callback_data="adm:guides")],
                 [InlineKeyboardButton(text="📝 ویرایش متن‌ها و عنوان‌ها", callback_data="set:texts")],
                 [InlineKeyboardButton(text="🎛 ویرایش متن کلیدهای منو", callback_data="set:btns")],
                 [InlineKeyboardButton(text="🔘 ویرایش عنوان دکمه‌های زیرمنو", callback_data="set:subbtns")],
                 [InlineKeyboardButton(text="💾 دریافت بکاپ دیتابیس", callback_data="set:backup")],
+                [InlineKeyboardButton(text="♻️ بازگردانی بکاپ دیتابیس", callback_data="set:restore")],
                 [InlineKeyboardButton(text="↩️ بازگشت", callback_data="adm:home")],
             ]
         )
         await call.message.edit_text("🛠 <b>تنظیمات عمومی و پشتیبان‌گیری</b>", reply_markup=kb)
         await call.answer()
+        return
+
+    if data == "set:restore":
+        if not is_super_admin(uid_actor):
+            await call.answer("بازگردانی بکاپ فقط مخصوص مدیر کل است.", show_alert=True)
+            return
+        await state.set_state(AdminFlow.waiting_restore_db)
+        await call.message.answer(
+            "♻️ فایل بکاپ دیتابیس (<code>.sqlite3</code> یا <code>.db</code>) را به‌صورت Document ارسال کنید.\n"
+            "پیش از جایگزینی، یک بکاپ ایمنی از وضعیت فعلی ذخیره می‌شود (یا /cancel بزنید):"
+        )
+        await call.answer()
+        return
+
+    if data == "adm:guides":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        await render_guides_admin(call.message, edit=True)
+        await call.answer()
+        return
+
+    if data == "agd:add":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        await state.set_state(AdminFlow.waiting_guide_title)
+        await call.message.answer("عنوان زیرمنوی آموزشی جدید را بنویسید (مثلاً: <code>📱 اندروید</code>) یا /cancel بزنید:")
+        await call.answer()
+        return
+
+    if data.startswith("agd:manage:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        gid = int(data.split(":")[2])
+        await render_guide_items_admin(call.message, gid, edit=True)
+        await call.answer()
+        return
+
+    if data.startswith("agd:del:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        gid = int(data.split(":")[2])
+        with db() as c:
+            c.execute("DELETE FROM guide_items WHERE guide_id=?", (gid,))
+            c.execute("DELETE FROM guides WHERE id=?", (gid,))
+            c.commit()
+        await render_guides_admin(call.message, edit=True)
+        await call.answer("زیرمنو حذف شد.")
+        return
+
+    if data.startswith("agd:add_item:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        gid = int(data.split(":")[2])
+        await state.update_data(target_guide_id=gid)
+        await state.set_state(AdminFlow.waiting_guide_content)
+        await call.message.answer(
+            "محتوای آموزشی را بفرستید (متن، عکس+کپشن، ویدئو+کپشن، فایل/APK/ZIP+کپشن یا ویس) یا /cancel بزنید:"
+        )
+        await call.answer()
+        return
+
+    if data.startswith("agd:item_del:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        _, _, gid_s, iid_s = data.split(":")
+        gid, iid = int(gid_s), int(iid_s)
+        with db() as c:
+            c.execute("DELETE FROM guide_items WHERE id=? AND guide_id=?", (iid, gid))
+            c.commit()
+        await render_guide_items_admin(call.message, gid, edit=True)
+        await call.answer("آیتم حذف شد.")
         return
 
     if data == "set:texts":
@@ -2414,6 +2879,142 @@ async def show_user_card(message: Message, uid: int):
     )
 
 
+async def admin_restore_db_handler(message: Message, state: FSMContext, bot: Bot):
+    uid_actor = message.from_user.id
+    if not is_super_admin(uid_actor):
+        await state.clear()
+        await message.answer("فقط مدیر کل می‌تواند بکاپ را بازگردانی کند.")
+        return
+
+    doc = message.document
+    if not doc:
+        await message.answer("لطفاً فایل بکاپ را به‌صورت Document ارسال کنید یا /cancel بزنید.")
+        return
+
+    fname = (doc.file_name or "").lower()
+    if not (fname.endswith(".sqlite3") or fname.endswith(".db")):
+        await message.answer("پسوند فایل باید <code>.sqlite3</code> یا <code>.db</code> باشد.")
+        return
+
+    tmp_path = f"{DB_PATH}.restore_tmp"
+    safety_path = f"pre_restore_backup_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M')}.sqlite3"
+
+    try:
+        file_info = await bot.get_file(doc.file_id)
+        await bot.download_file(file_info.file_path, destination=tmp_path)
+
+        with open(tmp_path, "rb") as f:
+            header = f.read(16)
+        if header != b"SQLite format 3\x00":
+            os.remove(tmp_path)
+            await message.answer("فایل ارسال‌شده یک دیتابیس معتبر SQLite نیست.")
+            return
+
+        test_conn = sqlite3.connect(tmp_path)
+        integrity = test_conn.execute("PRAGMA integrity_check;").fetchone()
+        test_conn.close()
+        if not integrity or integrity[0].lower() != "ok":
+            os.remove(tmp_path)
+            await message.answer("سلامت فایل بکاپ تایید نشد (ممکن است آسیب‌دیده باشد).")
+            return
+
+        if os.path.exists(DB_PATH):
+            with open(DB_PATH, "rb") as src, open(safety_path, "wb") as dst:
+                dst.write(src.read())
+
+        os.replace(tmp_path, DB_PATH)
+        db()
+
+        await state.clear()
+        if os.path.exists(safety_path):
+            with open(safety_path, "rb") as f:
+                await message.answer_document(
+                    BufferedInputFile(f.read(), filename=safety_path),
+                    caption="🛡 بکاپ ایمنی دیتابیس قبلی (قبل از ریستور)",
+                )
+        await message.answer(
+            "✅ بکاپ دیتابیس با موفقیت بازگردانی شد.",
+            reply_markup=back_to_admin_kb(),
+        )
+    except Exception as e:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        await message.answer(f"❌ خطا در بازگردانی بکاپ: {e}")
+
+
+async def admin_guide_content_handler(message: Message, state: FSMContext):
+    uid_actor = message.from_user.id
+    if not is_admin(uid_actor) or not has_admin_perm(uid_actor, "settings"):
+        await state.clear()
+        return
+
+    gid = (await state.get_data())["target_guide_id"]
+    ctype = None
+    fid = None
+    text_val = None
+
+    if message.photo:
+        ctype, fid, text_val = "photo", message.photo[-1].file_id, (message.caption or "").strip() or None
+    elif message.video:
+        ctype, fid, text_val = "video", message.video.file_id, (message.caption or "").strip() or None
+    elif message.document:
+        ctype, fid, text_val = "document", message.document.file_id, (message.caption or "").strip() or None
+    elif message.voice:
+        ctype, fid, text_val = "voice", message.voice.file_id, (message.caption or "").strip() or None
+    elif message.audio:
+        ctype, fid, text_val = "audio", message.audio.file_id, (message.caption or "").strip() or None
+    elif message.text:
+        ctype, fid, text_val = "text", None, message.text.strip()
+
+    if not ctype:
+        await message.answer("فرمت پشتیبانی نمی‌شود. متن، عکس، ویدئو، فایل یا ویس بفرستید:")
+        return
+
+    with db() as c:
+        c.execute(
+            "INSERT INTO guide_items(guide_id, content_type, text_content, file_id, created_at) VALUES(?,?,?,?,?)",
+            (gid, ctype, text_val, fid, datetime.now(timezone.utc).isoformat()),
+        )
+        c.commit()
+
+    await state.clear()
+    await render_guide_items_admin(message, gid, edit=False)
+
+
+async def admin_topup_reject_handler(message: Message, state: FSMContext, bot: Bot):
+    uid_actor = message.from_user.id
+    if not is_admin(uid_actor) or not has_admin_perm(uid_actor, "wallet"):
+        await state.clear()
+        return
+
+    data = await state.get_data()
+    topup_id = data["topup_id"]
+    target_uid = data["topup_uid"]
+    amt = data["topup_amt"]
+
+    with db() as c:
+        c.execute("UPDATE topup_requests SET status='rejected' WHERE id=?", (topup_id,))
+        c.commit()
+
+    prefix = f"❌ درخواست شارژ کیف پول شما (<b>#{topup_id}</b> — {amt:,} تومان) رد شد."
+    try:
+        if message.photo:
+            cap = f"{prefix}\n\n{message.caption}" if message.caption else prefix
+            await bot.send_photo(target_uid, message.photo[-1].file_id, caption=cap)
+        else:
+            body = (message.text or "").strip()
+            msg_txt = f"{prefix}\nدلیل: {body}" if body else prefix
+            await bot.send_message(target_uid, msg_txt)
+    except Exception:
+        pass
+
+    await state.clear()
+    await message.answer(f"❌ درخواست شارژ #{topup_id} رد شد و پیام برای کاربر ارسال گردید.", reply_markup=back_to_admin_kb())
+
+
 async def admin_delivery_handler(message: Message, state: FSMContext, bot: Bot):
     uid_actor = message.from_user.id
     if not is_admin(uid_actor):
@@ -2542,6 +3143,29 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         return
     cur_state = await state.get_state()
     txt = (message.text or "").strip()
+
+    if cur_state == AdminFlow.waiting_guide_title.state:
+        if not has_admin_perm(uid_actor, "settings"):
+            await state.clear()
+            return
+        with db() as c:
+            c.execute(
+                "INSERT INTO guides(title, sort_order, created_at) VALUES(?, 99, ?)",
+                (txt, datetime.now(timezone.utc).isoformat()),
+            )
+            c.commit()
+        await state.clear()
+        await render_guides_admin(message, edit=False)
+        return
+
+    if cur_state == AdminFlow.waiting_order_user_search.state:
+        if not has_admin_perm(uid_actor, "orders"):
+            await state.clear()
+            await message.answer("این دسترسی برای شما فعال نیست.")
+            return
+        await state.clear()
+        await render_orders_list(message, mode="all", user_query=txt, edit=False)
+        return
 
     if cur_state == AdminFlow.waiting_renew_search.state:
         if not has_admin_perm(uid_actor, "orders"):
@@ -2738,8 +3362,23 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
         delta = int(txt)
         uid = (await state.get_data())["target_user_id"]
         add_balance(uid, delta, "admin_adjust", "تنظیم موجودی توسط مدیر")
+        new_bal = get_balance(uid)
         await state.clear()
-        await message.answer("✅ موجودی کاربر به‌روزرسانی شد.", reply_markup=back_to_admin_kb())
+        if delta >= 0:
+            user_notice = (
+                f"💰 کیف پول شما توسط مدیر <b>{delta:,} تومان</b> شارژ شد.\n"
+                f"موجودی فعلی: <b>{new_bal:,} تومان</b>"
+            )
+        else:
+            user_notice = (
+                f"💰 مبلغ <b>{abs(delta):,} تومان</b> از کیف پول شما توسط مدیر کسر شد.\n"
+                f"موجودی فعلی: <b>{new_bal:,} تومان</b>"
+            )
+        try:
+            await bot.send_message(uid, user_notice)
+        except Exception:
+            pass
+        await message.answer("✅ موجودی کاربر به‌روزرسانی و به او اطلاع داده شد.", reply_markup=back_to_admin_kb())
         return
 
     if cur_state == AdminFlow.waiting_custom_text.state:
@@ -2820,20 +3459,25 @@ async def main():
     dp.callback_query.register(
         admin_callback,
         F.data.startswith("adm:")
+        | F.data.startswith("agd:")
         | F.data.startswith("apkg:")
         | F.data.startswith("feat:")
         | F.data.startswith("usr:")
         | F.data.startswith("promo:")
         | F.data.startswith("disc:")
         | F.data.startswith("stats:")
+        | F.data.startswith("ord_rep:")
+        | F.data.startswith("topup:")
         | F.data.startswith("shutdown:")
         | F.data.startswith("set:")
         | F.data.startswith("edittxt:")
         | F.data.startswith("link:")
         | F.data.startswith("reject:")
-        | (F.data == "setcard"),
+        | (F.data == "setcard")
+        | (F.data == "wallet:export_txt"),
     )
 
+    dp.callback_query.register(guide_open_callback, F.data.startswith("guide:open:"))
     dp.callback_query.register(duration_back, F.data == "dur:back")
     dp.callback_query.register(choose_duration, F.data.startswith("dur:"))
     dp.callback_query.register(choose_package, F.data.startswith("pkg:"))
@@ -2846,7 +3490,10 @@ async def main():
     dp.message.register(wallet_topup_receipt, UserFlow.waiting_topup_receipt)
     dp.message.register(receive_receipt, UserFlow.waiting_receipt)
 
+    dp.message.register(admin_restore_db_handler, AdminFlow.waiting_restore_db)
+    dp.message.register(admin_guide_content_handler, AdminFlow.waiting_guide_content)
     dp.message.register(admin_delivery_handler, AdminFlow.waiting_link)
+    dp.message.register(admin_topup_reject_handler, AdminFlow.waiting_topup_reject)
     dp.message.register(admin_direct_media_handler, AdminFlow.waiting_direct_media)
     dp.message.register(admin_broadcast_handler, AdminFlow.waiting_broadcast)
 
@@ -2866,6 +3513,8 @@ async def main():
             AdminFlow.waiting_custom_text,
             AdminFlow.waiting_add_admin,
             AdminFlow.waiting_renew_search,
+            AdminFlow.waiting_order_user_search,
+            AdminFlow.waiting_guide_title,
         ),
     )
 
