@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from aiogram import Bot, Dispatcher, F
@@ -115,7 +116,7 @@ SUB_BUTTON_LABELS = {
 DEFAULT_TEXTS = {
     "txt_start": "به ربات <b>Arnik Vpn</b> خوش آمدید.\n\nاز منوی زیر گزینه موردنظرتان را انتخاب کنید.",
     "txt_duration_prompt": "⏳ مدت‌زمان اشتراک موردنظر خود را انتخاب کنید:",
-    "txt_renew_prompt": "🔄 لطفاً نام کاربری (یوزر) اکانت قدیمی خود را برای تمدید وارد کنید (یا /cancel بزنید):",
+    "txt_renew_prompt": "🔄 لطفاً یوزر (عدد ۴ یا ۵ رقمی) اکانت قدیمی خود را برای تمدید وارد کنید (یا /cancel بزنید):",
     "txt_buy_header": "📦 <b>تعرفه سرویس حجمی</b>\nسرویس موردنظر را انتخاب کنید:",
     "txt_invoice_header": "🧾 <b>پیش‌فاکتور سفارش</b>",
     "txt_wallet_header": "💰 <b>کیف پول شما</b>",
@@ -265,6 +266,14 @@ def db():
                         permissions TEXT NOT NULL DEFAULT '{}',
                         added_at TEXT NOT NULL
                     )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS custom_menus (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        parent_id INTEGER,
+                        title TEXT NOT NULL,
+                        content TEXT NOT NULL DEFAULT '',
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        is_active INTEGER NOT NULL DEFAULT 1
+                    )""")
 
     admin_cols = {r[1] for r in conn.execute("PRAGMA table_info(admins)").fetchall()}
     if "permissions" not in admin_cols:
@@ -351,6 +360,30 @@ def get_sub_btn(key):
     return get_setting(key, DEFAULT_SUB_BUTTONS[key])
 
 
+def get_root_custom_menus(active_only: bool = True):
+    with db() as c:
+        if active_only:
+            return c.execute(
+                "SELECT id, title, content FROM custom_menus WHERE parent_id IS NULL AND is_active=1 ORDER BY sort_order ASC, id ASC"
+            ).fetchall()
+        return c.execute(
+            "SELECT id, parent_id, title, content, is_active FROM custom_menus WHERE parent_id IS NULL ORDER BY sort_order ASC, id ASC"
+        ).fetchall()
+
+
+def get_child_custom_menus(parent_id: int, active_only: bool = True):
+    with db() as c:
+        if active_only:
+            return c.execute(
+                "SELECT id, title, content FROM custom_menus WHERE parent_id=? AND is_active=1 ORDER BY sort_order ASC, id ASC",
+                (parent_id,),
+            ).fetchall()
+        return c.execute(
+            "SELECT id, parent_id, title, content, is_active FROM custom_menus WHERE parent_id=? ORDER BY sort_order ASC, id ASC",
+            (parent_id,),
+        ).fetchall()
+
+
 def build_duration_kb():
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -361,15 +394,19 @@ def build_duration_kb():
 
 
 def build_main_kb():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=get_btn("btn_buy")), KeyboardButton(text=get_btn("btn_renew"))],
-            [KeyboardButton(text=get_btn("btn_wallet")), KeyboardButton(text=get_btn("btn_account"))],
-            [KeyboardButton(text=get_btn("btn_orders")), KeyboardButton(text=get_btn("btn_referral"))],
-            [KeyboardButton(text=get_btn("btn_guide")), KeyboardButton(text=get_btn("btn_support"))],
-        ],
-        resize_keyboard=True,
-    )
+    rows = [
+        [KeyboardButton(text=get_btn("btn_buy")), KeyboardButton(text=get_btn("btn_renew"))],
+        [KeyboardButton(text=get_btn("btn_wallet")), KeyboardButton(text=get_btn("btn_account"))],
+        [KeyboardButton(text=get_btn("btn_orders")), KeyboardButton(text=get_btn("btn_referral"))],
+        [KeyboardButton(text=get_btn("btn_guide")), KeyboardButton(text=get_btn("btn_support"))],
+    ]
+    roots = get_root_custom_menus(active_only=True)
+    for i in range(0, len(roots), 2):
+        chunk = [KeyboardButton(text=roots[i][1])]
+        if i + 1 < len(roots):
+            chunk.append(KeyboardButton(text=roots[i + 1][1]))
+        rows.append(chunk)
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 def feature_enabled(key):
@@ -609,6 +646,7 @@ class UserFlow(StatesGroup):
     waiting_receipt = State()
     waiting_topup_amount = State()
     waiting_topup_receipt = State()
+    waiting_order_renew_fix = State()
 
 
 class AdminFlow(StatesGroup):
@@ -633,6 +671,10 @@ class AdminFlow(StatesGroup):
     waiting_guide_title = State()
     waiting_guide_content = State()
     waiting_restore_db = State()
+    waiting_menu_title = State()
+    waiting_menu_content = State()
+    waiting_menu_edit_title = State()
+    waiting_menu_edit_content = State()
 
 
 def back_to_admin_kb():
@@ -641,17 +683,30 @@ def back_to_admin_kb():
     )
 
 
-def admin_order_kb(order_id, status="pending"):
+def admin_order_kb(order_id, status="pending", order_type="purchase"):
     if status in {"delivered", "rejected"}:
         return InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="🔗 ارسال مجدد لینک/عکس", callback_data=f"link:{order_id}")]]
         )
+    rows = [
+        [
+            InlineKeyboardButton(text="🔗 ارسال لینک / عکس", callback_data=f"link:{order_id}"),
+            InlineKeyboardButton(text="❌ رد سفارش", callback_data=f"reject:{order_id}"),
+        ]
+    ]
+    if order_type == "renew":
+        rows.append([InlineKeyboardButton(text="✏️ اصلاح یوزر از کاربر", callback_data=f"fixrenew:{order_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_renew_verify_kb(order_id: int):
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="🔗 ارسال لینک / عکس", callback_data=f"link:{order_id}"),
-                InlineKeyboardButton(text="❌ رد سفارش", callback_data=f"reject:{order_id}"),
-            ]
+                InlineKeyboardButton(text="✅ تایید یوزر جدید", callback_data=f"renewok:{order_id}"),
+                InlineKeyboardButton(text="↩️ درخواست مجدد از کاربر", callback_data=f"fixrenew:{order_id}"),
+            ],
+            [InlineKeyboardButton(text="🔗 ارسال لینک / عکس", callback_data=f"link:{order_id}")],
         ]
     )
 
@@ -720,27 +775,33 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
             "SELECT COUNT(*) FROM orders WHERE status='delivered' AND created_at >= ?",
             (start_iso,),
         ).fetchone()[0]
-        rev = c.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM orders WHERE status='delivered' AND created_at >= ?",
+        rev, disc_total, disc_orders_cnt = c.execute(
+            """SELECT COALESCE(SUM(amount), 0),
+                      COALESCE(SUM(discount_amount), 0),
+                      COALESCE(SUM(CASE WHEN COALESCE(discount_amount, 0) > 0 OR COALESCE(discount_code, '') != '' THEN 1 ELSE 0 END), 0)
+               FROM orders WHERE status='delivered' AND created_at >= ?""",
             (start_iso,),
-        ).fetchone()[0]
+        ).fetchone()
+        gross_rev = rev + disc_total
         cost_total = c.execute(
             "SELECT COALESCE(SUM(cost_price), 0) FROM orders WHERE status='delivered' AND created_at >= ?",
             (start_iso,),
         ).fetchone()[0]
         profit_total = rev - cost_total
 
-        renew_ord_cnt, renew_del_cnt, renew_rev = c.execute(
+        renew_ord_cnt, renew_del_cnt, renew_rev, renew_disc = c.execute(
             """SELECT COUNT(*),
                       COALESCE(SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), 0),
-                      COALESCE(SUM(CASE WHEN status='delivered' THEN amount ELSE 0 END), 0)
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN amount ELSE 0 END), 0),
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN discount_amount ELSE 0 END), 0)
                FROM orders WHERE order_type='renew' AND created_at >= ?""",
             (start_iso,),
         ).fetchone()
-        buy_ord_cnt, buy_del_cnt, buy_rev = c.execute(
+        buy_ord_cnt, buy_del_cnt, buy_rev, buy_disc = c.execute(
             """SELECT COUNT(*),
                       COALESCE(SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), 0),
-                      COALESCE(SUM(CASE WHEN status='delivered' THEN amount ELSE 0 END), 0)
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN amount ELSE 0 END), 0),
+                      COALESCE(SUM(CASE WHEN status='delivered' THEN discount_amount ELSE 0 END), 0)
                FROM orders WHERE order_type!='renew' AND created_at >= ?""",
             (start_iso,),
         ).fetchone()
@@ -755,13 +816,18 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
         "total_users": total_users,
         "ord_cnt": ord_cnt,
         "del_cnt": del_cnt,
+        "gross_rev": gross_rev,
+        "disc_total": disc_total,
+        "disc_orders_cnt": disc_orders_cnt,
         "rev": rev,
         "renew_ord_cnt": renew_ord_cnt,
         "renew_del_cnt": renew_del_cnt,
         "renew_rev": renew_rev,
+        "renew_disc": renew_disc,
         "buy_ord_cnt": buy_ord_cnt,
         "buy_del_cnt": buy_del_cnt,
         "buy_rev": buy_rev,
+        "buy_disc": buy_disc,
         "cost_total": cost_total,
         "profit_total": profit_total,
         "tot_bal": tot_bal,
@@ -773,17 +839,19 @@ def build_stats_report(period: str = "day", include_profit: bool = False) -> tup
         "",
         f"• کاربران جدید در بازه: <b>{new_users:,}</b> (کل: {total_users:,})",
         f"• کل سفارش‌های ثبت‌شده: <b>{ord_cnt:,}</b> (تحویل‌شده: <b>{del_cnt:,}</b>)",
-        f"• مجموع فروش تحویل‌شده: <b>{rev:,} تومان</b>",
+        f"• فروش ناخالص (قبل از تخفیف): <b>{gross_rev:,} تومان</b>",
+        f"• مجموع تخفیف‌های اعمال‌شده: <b>-{disc_total:,} تومان</b> (در {disc_orders_cnt:,} سفارش)",
+        f"• <b>فروش خالص تحویل‌شده: {rev:,} تومان</b>",
         "",
         "<b>تفکیک نوع سفارش:</b>",
-        f"• 🔄 تمدید اکانت: <b>{renew_del_cnt:,}</b> تحویل‌شده از {renew_ord_cnt:,} ثبت | فروش: <b>{renew_rev:,} تومان</b>",
-        f"• 🛒 خرید جدید: <b>{buy_del_cnt:,}</b> تحویل‌شده از {buy_ord_cnt:,} ثبت | فروش: <b>{buy_rev:,} تومان</b>",
+        f"• 🔄 تمدید اکانت: <b>{renew_del_cnt:,}</b> از {renew_ord_cnt:,} | فروش: <b>{renew_rev:,} ت</b> (تخفیف: -{renew_disc:,} ت)",
+        f"• 🛒 خرید جدید: <b>{buy_del_cnt:,}</b> از {buy_ord_cnt:,} | فروش: <b>{buy_rev:,} ت</b> (تخفیف: -{buy_disc:,} ت)",
     ]
     if include_profit:
         lines += [
             "",
             f"• مجموع قیمت خرید (بیس): <b>{cost_total:,} تومان</b>",
-            f"• <b>سود خالص: {profit_total:,} تومان</b>",
+            f"• <b>سود خالص (پس از تخفیف و بیس): {profit_total:,} تومان</b>",
         ]
     lines.append(f"• مجموع موجودی کیف پول کاربران: <b>{tot_bal:,} تومان</b>")
 
@@ -799,9 +867,11 @@ def build_report_file_bytes(period: str, include_profit: bool = False) -> tuple[
         f"مبدا محاسبه: {info['since']}",
         f"کاربران جدید: {info['new_users']} (کل: {info['total_users']})",
         f"کل سفارش‌ها: {info['ord_cnt']} | تحویل‌شده: {info['del_cnt']}",
-        f"مجموع فروش تحویل‌شده: {info['rev']} تومان",
-        f"تمدید اکانت: {info['renew_del_cnt']} تحویل‌شده از {info['renew_ord_cnt']} | فروش: {info['renew_rev']} تومان",
-        f"خرید جدید: {info['buy_del_cnt']} تحویل‌شده از {info['buy_ord_cnt']} | فروش: {info['buy_rev']} تومان",
+        f"فروش ناخالص (قبل از تخفیف): {info['gross_rev']} تومان",
+        f"مجموع تخفیف‌های تحویل‌شده: -{info['disc_total']} تومان (در {info['disc_orders_cnt']} سفارش)",
+        f"فروش خالص تحویل‌شده: {info['rev']} تومان",
+        f"تمدید اکانت: {info['renew_del_cnt']} از {info['renew_ord_cnt']} | فروش: {info['renew_rev']} ت | تخفیف: -{info['renew_disc']} ت",
+        f"خرید جدید: {info['buy_del_cnt']} از {info['buy_ord_cnt']} | فروش: {info['buy_rev']} ت | تخفیف: -{info['buy_disc']} ت",
     ]
     if include_profit:
         lines += [
@@ -814,15 +884,17 @@ def build_report_file_bytes(period: str, include_profit: bool = False) -> tuple[
     since_iso = (now - timedelta(days=period_days)).isoformat()
     with db() as c:
         rows = c.execute(
-            """SELECT id, user_id, username, first_name, order_type, renew_username, volume, duration_months, amount, status, created_at
+            """SELECT id, user_id, username, first_name, order_type, renew_username, volume, duration_months,
+                      amount, discount_code, discount_amount, status, created_at
                FROM orders WHERE created_at >= ? ORDER BY id DESC""",
             (since_iso,),
         ).fetchall()
 
     lines.append("\n--- لیست سفارش‌های بازه ---")
-    for oid, uid, uname, fname, otype, r_user, vol, dur, amt, st, created in rows:
+    for oid, uid, uname, fname, otype, r_user, vol, dur, amt, d_code, d_amt, st, created in rows:
         t_str = f"تمدید({r_user or '-'})" if otype == "renew" else "خرید"
-        lines.append(f"#{oid} | {fname or '-'} (@{uname or '-'}) [{uid}] | {t_str} | {vol}GB/{dur}M | {amt}T | {st} | {created[:16]}")
+        d_str = f"تخفیف:{d_code or '-'}(-{d_amt or 0}T)" if (d_code or d_amt) else "بدون‌تخفیف"
+        lines.append(f"#{oid} | {fname or '-'} (@{uname or '-'}) [{uid}] | {t_str} | {vol}GB/{dur}M | {amt}T | {d_str} | {st} | {created[:16]}")
 
     fname = f"orders_report_{period}_{now.strftime('%Y%m%d_%H%M')}.txt"
     return ("\n".join(lines) + "\n").encode("utf-8"), fname, info["period_label"]
@@ -923,7 +995,7 @@ async def order_alarm_watcher(bot: Bot):
                     )
                     for aid in targets:
                         try:
-                            await bot.send_message(aid, alarm_text, reply_markup=admin_order_kb(oid, "pending"))
+                            await bot.send_message(aid, alarm_text, reply_markup=admin_order_kb(oid, "pending", otype))
                         except Exception:
                             pass
                     with db() as c:
@@ -995,8 +1067,8 @@ async def renew_menu(message: Message, state: FSMContext):
 
 async def receive_renew_username(message: Message, state: FSMContext):
     renew_user = (message.text or "").strip()
-    if len(renew_user) < 2 or " " in renew_user:
-        await message.answer("لطفاً نام کاربری (یوزر) اکانت را بدون فاصله و معتبر وارد کنید (یا /cancel بزنید):")
+    if not re.fullmatch(r"\d{4,5}", renew_user):
+        await message.answer("❌ یوزر تمدید باید فقط یک عدد <b>۴ یا ۵ رقمی</b> باشد (مثال: <code>1234</code> یا <code>12345</code>). دوباره وارد کنید یا /cancel بزنید:")
         return
 
     await state.update_data(order_type="renew", renew_username=renew_user)
@@ -1006,6 +1078,61 @@ async def receive_renew_username(message: Message, state: FSMContext):
         f"✅ یوزر <code>{renew_user}</code> برای تمدید ثبت شد.\n\n{prompt}",
         reply_markup=build_duration_kb(),
     )
+
+
+async def receive_order_renew_fix(message: Message, state: FSMContext, bot: Bot):
+    new_user = (message.text or "").strip()
+    if not re.fullmatch(r"\d{4,5}", new_user):
+        await message.answer("❌ لطفاً فقط یک عدد <b>۴ یا ۵ رقمی</b> صحیح وارد کنید (یا /cancel بزنید):")
+        return
+
+    data = await state.get_data()
+    oid = data.get("fix_order_id")
+    if not oid:
+        await state.clear()
+        return
+
+    with db() as c:
+        row = c.execute(
+            "SELECT user_id, username, first_name, volume, duration_months, amount, discount_code, discount_amount, pay_method, receipt_file_id, status "
+            "FROM orders WHERE id=?",
+            (oid,),
+        ).fetchone()
+        if not row:
+            await state.clear()
+            await message.answer("سفارش موردنظر یافت نشد.")
+            return
+        c.execute("UPDATE orders SET renew_username=? WHERE id=?", (new_user, oid))
+        c.commit()
+
+    await state.clear()
+    await message.answer(f"✅ یوزر جدید <code>{new_user}</code> برای سفارش <b>#{oid}</b> ثبت شد و برای بررسی مدیر ارسال گردید.", reply_markup=build_main_kb())
+
+    uid, uname, fname, vol, dur, amt, d_code, d_amt, pm, receipt_id, st = row
+    dur_label = "یک ماهه" if dur == 1 else "سه ماهه"
+    pay_label = "کیف پول (کسر خودکار)" if pm == "wallet" else "کارت‌به‌کارت"
+    disc_line = ""
+    if d_code or (d_amt and d_amt > 0):
+        base_amt = amt + (d_amt or 0)
+        pct_txt = f" ({round((d_amt / base_amt) * 100, 1)}%)" if base_amt > 0 and d_amt else ""
+        disc_line = f"🎁 کد تخفیف: <code>{d_code or '-'}</code> — <b>{(d_amt or 0):,} تومان</b>{pct_txt}\n"
+
+    notify_txt = (
+        f"✏️ <b>اصلاح یوزر تمدید در سفارش #{oid}</b>\n"
+        f"یوزر جدید ارسال‌شده توسط کاربر: <code>{new_user}</code>\n"
+        f"کاربر: {fname or '-'} (@{uname or 'ندارد'} | <code>{uid}</code>)\n"
+        f"سرویس: {vol} گیگ ({dur_label}) — {amt:,} تومان ({pay_label})\n"
+        f"{disc_line}"
+        f"وضعیت سفارش: {STATUS_LABELS.get(st, st)}"
+    )
+    for aid in get_order_handler_admin_ids():
+        try:
+            if receipt_id:
+                await bot.send_photo(aid, receipt_id, caption=notify_txt, reply_markup=admin_renew_verify_kb(oid))
+            else:
+                await bot.send_message(aid, notify_txt, reply_markup=admin_renew_verify_kb(oid))
+        except Exception:
+            pass
 
 
 async def choose_duration(call: CallbackQuery, state: FSMContext):
@@ -1165,7 +1292,10 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
-    final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
+    orig_amount = int(data["orig_amount"])
+    disc_code = data.get("discount_code")
+    disc_amt = int(data.get("discount_amount", 0))
+    final = max(0, orig_amount - disc_amt)
     cost_price = int(data.get("cost_price", 0))
     otype = data.get("order_type", "purchase")
     r_user = data.get("renew_username")
@@ -1200,8 +1330,8 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
                     data.get("duration_months", 1),
                     final,
                     cost_price,
-                    data.get("discount_code"),
-                    data.get("discount_amount", 0),
+                    disc_code,
+                    disc_amt,
                     "wallet",
                     datetime.now(timezone.utc).isoformat(),
                 ),
@@ -1230,6 +1360,9 @@ async def checkout_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             final,
             "کیف پول (کسر خودکار)",
             None,
+            discount_code=disc_code,
+            discount_amount=disc_amt,
+            orig_amount=orig_amount,
         )
         await call.answer()
         return
@@ -1269,7 +1402,10 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
         await message.answer("لطفاً تصویر رسید را به‌صورت عکس ارسال کنید یا /cancel بزنید.")
         return
     data = await state.get_data()
-    final = max(0, data["orig_amount"] - data.get("discount_amount", 0))
+    orig_amount = int(data["orig_amount"])
+    disc_code = data.get("discount_code")
+    disc_amt = int(data.get("discount_amount", 0))
+    final = max(0, orig_amount - disc_amt)
     cost_price = int(data.get("cost_price", 0))
     otype = data.get("order_type", "purchase")
     r_user = data.get("renew_username")
@@ -1292,8 +1428,8 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
                 data.get("duration_months", 1),
                 final,
                 cost_price,
-                data.get("discount_code"),
-                data.get("discount_amount", 0),
+                disc_code,
+                disc_amt,
                 "card",
                 file_id,
                 datetime.now(timezone.utc).isoformat(),
@@ -1318,23 +1454,49 @@ async def receive_receipt(message: Message, state: FSMContext, bot: Bot):
         final,
         "کارت‌به‌کارت",
         file_id,
+        discount_code=disc_code,
+        discount_amount=disc_amt,
+        orig_amount=orig_amount,
     )
 
 
-async def notify_admins_order(bot: Bot, user, order_id, order_type, renew_username, volume, duration_months, amount, pay_label, photo_id):
+async def notify_admins_order(
+    bot: Bot,
+    user,
+    order_id,
+    order_type,
+    renew_username,
+    volume,
+    duration_months,
+    amount,
+    pay_label,
+    photo_id,
+    discount_code: str | None = None,
+    discount_amount: int = 0,
+    orig_amount: int | None = None,
+):
     dur_label = "یک ماهه" if duration_months == 1 else "سه ماهه"
     type_line = (
         f"نوع سفارش: 🔄 <b>تمدید اکانت</b> (یوزر: <code>{renew_username or '-'}</code>)\n"
         if order_type == "renew"
         else "نوع سفارش: 🛒 <b>خرید سرویس جدید</b>\n"
     )
+    disc_lines = ""
+    if discount_code or discount_amount > 0:
+        base_val = orig_amount if (orig_amount and orig_amount > 0) else (amount + discount_amount)
+        pct_str = f" ({round((discount_amount / base_val) * 100, 1)}%)" if base_val > 0 and discount_amount > 0 else ""
+        disc_lines = (
+            f"🎁 کد تخفیف: <code>{discount_code or '-'}</code>\n"
+            f"💸 میزان تخفیف: <b>{discount_amount:,} تومان</b>{pct_str}\n"
+        )
     caption = (
         f"📦 <b>سفارش جدید #{order_id}</b>\n"
         f"{type_line}"
         f"کاربر: {user.full_name} (<code>{user.id}</code>)\n"
         f"نام کاربری: @{user.username or 'ندارد'}\n"
         f"حجم: {volume} گیگابایت ({dur_label})\n"
-        f"مبلغ: {amount:,} تومان\n"
+        f"{disc_lines}"
+        f"مبلغ قابل پرداخت: {amount:,} تومان\n"
         f"روش پرداخت: {pay_label}\n"
         f"وضعیت: {STATUS_LABELS['pending']}\n\n"
         "برای تحویل سرویس یا تایید تمدید، روی «🔗 ارسال لینک / عکس» بزنید."
@@ -1342,9 +1504,9 @@ async def notify_admins_order(bot: Bot, user, order_id, order_type, renew_userna
     for aid in get_order_handler_admin_ids():
         try:
             if photo_id:
-                await bot.send_photo(aid, photo_id, caption=caption, reply_markup=admin_order_kb(order_id, "pending"))
+                await bot.send_photo(aid, photo_id, caption=caption, reply_markup=admin_order_kb(order_id, "pending", order_type))
             else:
-                await bot.send_message(aid, caption, reply_markup=admin_order_kb(order_id, "pending"))
+                await bot.send_message(aid, caption, reply_markup=admin_order_kb(order_id, "pending", order_type))
         except Exception:
             pass
 
@@ -1599,9 +1761,102 @@ async def dynamic_main_menu_router(message: Message, state: FSMContext, bot: Bot
         await guide_menu(message, state)
     elif txt == get_btn("btn_support"):
         await support_menu(message, state)
+    else:
+        with db() as c:
+            row = c.execute(
+                "SELECT id, title, content FROM custom_menus WHERE parent_id IS NULL AND is_active=1 AND title=?",
+                (txt,),
+            ).fetchone()
+        if not row:
+            return
+        menu_id, title, content = row
+        children = get_child_custom_menus(menu_id, active_only=True)
+        body = content or f"📌 <b>{title}</b>"
+        if children:
+            kb = InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [InlineKeyboardButton(text=c_title, callback_data=f"cmenu:open:{c_id}")]
+                    for c_id, c_title, _ in children
+                ]
+            )
+            await message.answer(body, reply_markup=kb)
+        else:
+            await message.answer(body)
+
+
+async def custom_menu_open_callback(call: CallbackQuery):
+    menu_id = int(call.data.split(":")[2])
+    with db() as c:
+        row = c.execute(
+            "SELECT id, parent_id, title, content FROM custom_menus WHERE id=? AND is_active=1",
+            (menu_id,),
+        ).fetchone()
+    if not row:
+        await call.answer("این زیرمنو یافت نشد.", show_alert=True)
+        return
+    _, parent_id, title, content = row
+    children = get_child_custom_menus(menu_id, active_only=True)
+    text = f"📌 <b>{title}</b>\n\n{content}" if content else f"📌 <b>{title}</b>"
+    kb_rows = [
+        [InlineKeyboardButton(text=c_title, callback_data=f"cmenu:open:{c_id}")]
+        for c_id, c_title, _ in children
+    ]
+    if parent_id:
+        kb_rows.append([InlineKeyboardButton(text="↩️ بازگشت", callback_data=f"cmenu:open:{parent_id}")])
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows) if kb_rows else None
+    await call.message.answer(text, reply_markup=kb)
+    await call.answer()
 
 
 # ------------------ پنل مدیریت و دسترسی‌ها ------------------ #
+
+async def render_custom_menus_admin(message: Message, parent_id: int | None = None, edit: bool = True):
+    if parent_id is None:
+        rows = get_root_custom_menus(active_only=False)
+        header = "🗂 <b>مدیریت منوهای اصلی و زیرمنوهای سفارشی</b>\nیک منو را برای مدیریت زیرمنوها یا ویرایش انتخاب کنید:"
+    else:
+        with db() as c:
+            parent = c.execute("SELECT id, title FROM custom_menus WHERE id=?", (parent_id,)).fetchone()
+        if not parent:
+            await render_custom_menus_admin(message, parent_id=None, edit=edit)
+            return
+        rows = get_child_custom_menus(parent_id, active_only=False)
+        header = f"📂 <b>زیرمنوهای «{parent[1]}»</b>\nیک زیرمنو را مدیریت کنید:"
+
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    lines = [header, ""]
+    if not rows:
+        lines.append("موردی ثبت نشده است.")
+    else:
+        for item in rows:
+            mid, _, title, content, is_active = item
+            st = "✅" if is_active else "⛔️"
+            preview = (content or "").replace("\n", " ")[:30]
+            lines.append(f"{st} #{mid} — <b>{title}</b> {f'| {preview}' if preview else ''}")
+            row_btns = [
+                InlineKeyboardButton(text="✏️ نام", callback_data=f"cmenu:edittitle:{mid}"),
+                InlineKeyboardButton(text="📝 متن", callback_data=f"cmenu:editcontent:{mid}"),
+                InlineKeyboardButton(text=("⛔️" if is_active else "✅"), callback_data=f"cmenu:toggle:{mid}"),
+                InlineKeyboardButton(text="🗑", callback_data=f"cmenu:del:{mid}"),
+            ]
+            if parent_id is None:
+                row_btns.insert(0, InlineKeyboardButton(text="📂 زیرمنو", callback_data=f"cmenu:adm:{mid}"))
+            kb_rows.append(row_btns)
+
+    add_cb = "cmenu:add:root" if parent_id is None else f"cmenu:add:{parent_id}"
+    add_lbl = "➕ افزودن منوی اصلی جدید" if parent_id is None else "➕ افزودن زیرمنوی جدید"
+    kb_rows.append([InlineKeyboardButton(text=add_lbl, callback_data=add_cb)])
+    back_cb = "adm:settings" if parent_id is None else "adm:menus"
+    back_lbl = "↩️ بازگشت به تنظیمات" if parent_id is None else "↩️ بازگشت به منوهای اصلی"
+    kb_rows.append([InlineKeyboardButton(text=back_lbl, callback_data=back_cb)])
+
+    text = "\n".join(lines)
+    kb = InlineKeyboardMarkup(inline_keyboard=kb_rows)
+    if edit:
+        await message.edit_text(text, reply_markup=kb)
+    else:
+        await message.answer(text, reply_markup=kb)
+
 
 async def render_guides_admin(message: Message, edit: bool = True):
     with db() as c:
@@ -1789,10 +2044,13 @@ async def render_orders_list(
             lines.append(
                 f"{st_icon} <b>#{oid}</b> | {fname or '-'} ({u_str} | <code>{uid}</code>) | {t_str} | {vol}G/{dur_label} | {amt:,}ت"
             )
-            order_btn_rows.append([
+            btn_row = [
                 InlineKeyboardButton(text=f"🔗 لینک #{oid}", callback_data=f"link:{oid}"),
                 InlineKeyboardButton(text=f"❌ رد #{oid}", callback_data=f"reject:{oid}"),
-            ])
+            ]
+            if otype == "renew" and status == "pending":
+                btn_row.append(InlineKeyboardButton(text=f"✏️ یوزر #{oid}", callback_data=f"fixrenew:{oid}"))
+            order_btn_rows.append(btn_row)
 
     full_kb = InlineKeyboardMarkup(inline_keyboard=order_btn_rows + filter_kb_rows)
     text = "\n".join(lines)
@@ -2357,6 +2615,48 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         await call.answer()
         return
 
+    if data.startswith("fixrenew:"):
+        if not has_admin_perm(uid_actor, "orders"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        order_id = int(data.split(":")[1])
+        with db() as c:
+            row = c.execute("SELECT user_id, renew_username FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            await call.answer("سفارش یافت نشد.", show_alert=True)
+            return
+        cust_uid, old_user = row
+        await bot.send_message(
+            cust_uid,
+            f"⚠️ در سفارش تمدید <b>#{order_id}</b>، یوزر ارسال‌شده (<code>{old_user or '-'}</code>) نیاز به اصلاح دارد.\n"
+            "لطفاً یوزر صحیح (فقط یک عدد <b>۴ یا ۵ رقمی</b>) را همین‌جا ارسال کنید:",
+        )
+        cust_dp = Dispatcher()
+        cust_ctx = FSMContext(storage=state.storage, key=state.key.__class__(bot_id=bot.id, chat_id=cust_uid, user_id=cust_uid))
+        await cust_ctx.set_state(UserFlow.waiting_order_renew_fix)
+        await cust_ctx.update_data(fix_order_id=order_id)
+        await call.answer("پیام اصلاح یوزر برای کاربر ارسال شد.", show_alert=True)
+        return
+
+    if data.startswith("renewok:"):
+        if not has_admin_perm(uid_actor, "orders"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        order_id = int(data.split(":")[1])
+        with db() as c:
+            row = c.execute("SELECT user_id, renew_username FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not row:
+            await call.answer("سفارش یافت نشد.", show_alert=True)
+            return
+        cust_uid, r_user = row
+        try:
+            await bot.send_message(cust_uid, f"✅ یوزر جدید <code>{r_user or '-'}</code> برای سفارش <b>#{order_id}</b> توسط مدیر تایید شد.")
+        except Exception:
+            pass
+        await call.message.answer(f"✅ یوزر <code>{r_user or '-'}</code> برای سفارش #{order_id} تایید شد.", reply_markup=admin_order_kb(order_id, "pending", "renew"))
+        await call.answer()
+        return
+
     if data.startswith("link:"):
         if not has_admin_perm(uid_actor, "orders"):
             await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
@@ -2594,6 +2894,7 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
             return
         kb = InlineKeyboardMarkup(
             inline_keyboard=[
+                [InlineKeyboardButton(text="🗂 مدیریت منوهای اصلی و زیرمنوها", callback_data="adm:menus")],
                 [InlineKeyboardButton(text="📚 مدیریت آموزش‌ها و زیرمنوها", callback_data="adm:guides")],
                 [InlineKeyboardButton(text="📝 ویرایش متن‌ها و عنوان‌ها", callback_data="set:texts")],
                 [InlineKeyboardButton(text="🎛 ویرایش متن کلیدهای منو", callback_data="set:btns")],
@@ -2605,6 +2906,87 @@ async def admin_callback(call: CallbackQuery, state: FSMContext, bot: Bot):
         )
         await call.message.edit_text("🛠 <b>تنظیمات عمومی و پشتیبان‌گیری</b>", reply_markup=kb)
         await call.answer()
+        return
+
+    if data == "adm:menus":
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        await render_custom_menus_admin(call.message, parent_id=None, edit=True)
+        await call.answer()
+        return
+
+    if data.startswith("cmenu:adm:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        pid = int(data.split(":")[2])
+        await render_custom_menus_admin(call.message, parent_id=pid, edit=True)
+        await call.answer()
+        return
+
+    if data.startswith("cmenu:add:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        raw_parent = data.split(":")[2]
+        parent_id = None if raw_parent == "root" else int(raw_parent)
+        await state.update_data(new_menu_parent_id=parent_id)
+        await state.set_state(AdminFlow.waiting_menu_title)
+        await call.message.answer("عنوان منو/زیرمنوی جدید را بنویسید (یا /cancel بزنید):")
+        await call.answer()
+        return
+
+    if data.startswith("cmenu:edittitle:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        mid = int(data.split(":")[2])
+        await state.update_data(edit_menu_id=mid)
+        await state.set_state(AdminFlow.waiting_menu_edit_title)
+        await call.message.answer("عنوان جدید را وارد کنید (یا /cancel بزنید):")
+        await call.answer()
+        return
+
+    if data.startswith("cmenu:editcontent:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        mid = int(data.split(":")[2])
+        await state.update_data(edit_menu_id=mid)
+        await state.set_state(AdminFlow.waiting_menu_edit_content)
+        await call.message.answer("متن/محتوای جدید این منو را وارد کنید (یا /cancel بزنید):")
+        await call.answer()
+        return
+
+    if data.startswith("cmenu:toggle:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        mid = int(data.split(":")[2])
+        with db() as c:
+            row = c.execute("SELECT parent_id, is_active FROM custom_menus WHERE id=?", (mid,)).fetchone()
+            if row:
+                new_act = 0 if row[1] else 1
+                c.execute("UPDATE custom_menus SET is_active=? WHERE id=?", (new_act, mid))
+                c.commit()
+                await render_custom_menus_admin(call.message, parent_id=row[0], edit=True)
+        await call.answer("وضعیت تغییر کرد.")
+        return
+
+    if data.startswith("cmenu:del:"):
+        if not has_admin_perm(uid_actor, "settings"):
+            await call.answer("این دسترسی برای شما فعال نیست.", show_alert=True)
+            return
+        mid = int(data.split(":")[2])
+        with db() as c:
+            row = c.execute("SELECT parent_id FROM custom_menus WHERE id=?", (mid,)).fetchone()
+            parent_id = row[0] if row else None
+            c.execute("DELETE FROM custom_menus WHERE parent_id=?", (mid,))
+            c.execute("DELETE FROM custom_menus WHERE id=?", (mid,))
+            c.commit()
+        await render_custom_menus_admin(call.message, parent_id=parent_id, edit=True)
+        await call.answer("حذف شد.")
         return
 
     if data == "set:restore":
@@ -3144,6 +3526,48 @@ async def admin_text_handler(message: Message, state: FSMContext, bot: Bot):
     cur_state = await state.get_state()
     txt = (message.text or "").strip()
 
+    if cur_state == AdminFlow.waiting_menu_title.state:
+        if not has_admin_perm(uid_actor, "settings"):
+            await state.clear()
+            return
+        parent_id = (await state.get_data()).get("new_menu_parent_id")
+        with db() as c:
+            c.execute(
+                "INSERT INTO custom_menus(parent_id, title, content, sort_order, is_active) VALUES(?, ?, '', 99, 1)",
+                (parent_id, txt),
+            )
+            c.commit()
+        await state.clear()
+        await message.answer("✅ منو/زیرمنو اضافه شد.", reply_markup=build_main_kb() if parent_id is None else back_to_admin_kb())
+        await render_custom_menus_admin(message, parent_id=parent_id, edit=False)
+        return
+
+    if cur_state == AdminFlow.waiting_menu_edit_title.state:
+        if not has_admin_perm(uid_actor, "settings"):
+            await state.clear()
+            return
+        mid = (await state.get_data())["edit_menu_id"]
+        with db() as c:
+            row = c.execute("SELECT parent_id FROM custom_menus WHERE id=?", (mid,)).fetchone()
+            c.execute("UPDATE custom_menus SET title=? WHERE id=?", (txt, mid))
+            c.commit()
+        await state.clear()
+        await render_custom_menus_admin(message, parent_id=row[0] if row else None, edit=False)
+        return
+
+    if cur_state == AdminFlow.waiting_menu_edit_content.state:
+        if not has_admin_perm(uid_actor, "settings"):
+            await state.clear()
+            return
+        mid = (await state.get_data())["edit_menu_id"]
+        with db() as c:
+            row = c.execute("SELECT parent_id FROM custom_menus WHERE id=?", (mid,)).fetchone()
+            c.execute("UPDATE custom_menus SET content=? WHERE id=?", (txt, mid))
+            c.commit()
+        await state.clear()
+        await render_custom_menus_admin(message, parent_id=row[0] if row else None, edit=False)
+        return
+
     if cur_state == AdminFlow.waiting_guide_title.state:
         if not has_admin_perm(uid_actor, "settings"):
             await state.clear()
@@ -3460,6 +3884,12 @@ async def main():
         admin_callback,
         F.data.startswith("adm:")
         | F.data.startswith("agd:")
+        | F.data.startswith("cmenu:adm:")
+        | F.data.startswith("cmenu:add:")
+        | F.data.startswith("cmenu:edittitle:")
+        | F.data.startswith("cmenu:editcontent:")
+        | F.data.startswith("cmenu:toggle:")
+        | F.data.startswith("cmenu:del:")
         | F.data.startswith("apkg:")
         | F.data.startswith("feat:")
         | F.data.startswith("usr:")
@@ -3468,6 +3898,8 @@ async def main():
         | F.data.startswith("stats:")
         | F.data.startswith("ord_rep:")
         | F.data.startswith("topup:")
+        | F.data.startswith("fixrenew:")
+        | F.data.startswith("renewok:")
         | F.data.startswith("shutdown:")
         | F.data.startswith("set:")
         | F.data.startswith("edittxt:")
@@ -3477,6 +3909,7 @@ async def main():
         | (F.data == "wallet:export_txt"),
     )
 
+    dp.callback_query.register(custom_menu_open_callback, F.data.startswith("cmenu:open:"))
     dp.callback_query.register(guide_open_callback, F.data.startswith("guide:open:"))
     dp.callback_query.register(duration_back, F.data == "dur:back")
     dp.callback_query.register(choose_duration, F.data.startswith("dur:"))
@@ -3485,6 +3918,7 @@ async def main():
     dp.callback_query.register(wallet_topup_start, F.data == "wallet:topup")
 
     dp.message.register(receive_renew_username, UserFlow.waiting_renew_username)
+    dp.message.register(receive_order_renew_fix, UserFlow.waiting_order_renew_fix)
     dp.message.register(apply_discount_msg, UserFlow.waiting_discount)
     dp.message.register(wallet_topup_amount, UserFlow.waiting_topup_amount)
     dp.message.register(wallet_topup_receipt, UserFlow.waiting_topup_receipt)
@@ -3515,6 +3949,10 @@ async def main():
             AdminFlow.waiting_renew_search,
             AdminFlow.waiting_order_user_search,
             AdminFlow.waiting_guide_title,
+            AdminFlow.waiting_menu_title,
+            AdminFlow.waiting_menu_content,
+            AdminFlow.waiting_menu_edit_title,
+            AdminFlow.waiting_menu_edit_content,
         ),
     )
 
